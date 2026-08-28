@@ -2,11 +2,12 @@
 # rm-merge.sh - Merge a task's branch into the default branch (local only).
 #
 # Usage:
-#   rm-merge.sh <task-id> [project-dir]
+#   rm-merge.sh <task-id> [project-dir] <merge-message>
 #
 # Merges the worktree branch (rm-task/<id>) into the main repo's default
-# branch. The user must confirm via the main agent conversation before
-# this is called — this script does not prompt.
+# branch using the supplied descriptive merge commit message. The user must
+# confirm via the main agent conversation before this is called — this script
+# does not prompt.
 #
 # After merge, the worktree is destroyed (its branch is now part of main).
 # The user still needs to push manually.
@@ -18,11 +19,24 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/rm-lib.sh"
 
 usage() {
-  echo "Usage: $0 <task-id> [project-dir]"
+  echo "Usage: $0 <task-id> [project-dir] <merge-message>"
 }
 
 TASK_ID="${1:-}"
+PROJECT_DIR_ARG=""
+MERGE_MESSAGE=""
+if [ $# -ge 3 ]; then
+  PROJECT_DIR_ARG=$2
+  MERGE_MESSAGE=$3
+elif [ $# -ge 2 ]; then
+  MERGE_MESSAGE=$2
+fi
 [ -n "$TASK_ID" ] || { usage >&2; exit 2; }
+[ -n "$MERGE_MESSAGE" ] || {
+  echo "error: a descriptive merge message is required" >&2
+  usage >&2
+  exit 2
+}
 
 # Verify the task is completed before merging
 TASK_STATUS=$(rm_status_read "$TASK_ID" 2>/dev/null || echo "unknown")
@@ -39,13 +53,15 @@ WORKTREE_PATH=""
 
 # Try reading from herdr meta first
 GIT_ROOT=$(rm_read_herdr_meta_field "$TASK_ID" git_root 2>/dev/null || true)
-WORKTREE_BRANCH=$(rm_read_herdr_meta_field "$TASK_ID" worktree 2>/dev/null \
-  && git -C "$(rm_read_herdr_meta_field "$TASK_ID" worktree)" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
 WORKTREE_PATH=$(rm_read_herdr_meta_field "$TASK_ID" worktree 2>/dev/null || true)
+WORKTREE_BRANCH=""
+if [ -n "$WORKTREE_PATH" ]; then
+  WORKTREE_BRANCH=$(git -C "$WORKTREE_PATH" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+fi
 
 # If no git_root in meta, use project-dir arg
-if [ -z "$GIT_ROOT" ] && [ $# -ge 2 ]; then
-  GIT_ROOT=$(rm_git_root "${2}" 2>/dev/null || echo "${2}")
+if [ -z "$GIT_ROOT" ] && [ -n "$PROJECT_DIR_ARG" ]; then
+  GIT_ROOT=$(rm_git_root "$PROJECT_DIR_ARG" 2>/dev/null || echo "$PROJECT_DIR_ARG")
 fi
 
 # Derive branch from task id if not found
@@ -85,7 +101,7 @@ fi
 
 # Perform the merge
 rm_log "merging '$WORKTREE_BRANCH' into '$DEFAULT_BRANCH'..."
-MERGE_OUTPUT=$(git -C "$GIT_ROOT" merge --no-ff -m "Merge task $TASK_ID: $WORKTREE_BRANCH" "$WORKTREE_BRANCH" 2>&1) || {
+MERGE_OUTPUT=$(git -C "$GIT_ROOT" merge --no-ff -m "$MERGE_MESSAGE" "$WORKTREE_BRANCH" 2>&1) || {
   echo "error: merge failed:" >&2
   echo "$MERGE_OUTPUT" >&2
   echo "" >&2

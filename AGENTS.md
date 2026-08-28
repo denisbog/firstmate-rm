@@ -115,10 +115,15 @@ When notified of `completed`:
 ### 4b. Merge (on user confirmation)
 
 **Only if the user explicitly confirms** they want to merge:
+1. Generate a descriptive merge commit message from the original request, task summary, and implementation report. Use a concise subject that states the actual change, with an optional body covering important implementation details. Never use only the task ID, branch name, or a generic message such as `Merge task`.
+2. Pass that message to the merge tool:
 ```
-rm_merge_task taskId="<task-id>"
+rm_merge_task taskId="<task-id>" mergeMessage="<descriptive merge commit message>"
 ```
-This merges the task branch into the default branch locally and destroys the worktree. The user still needs to push to the remote manually.
+- **Bare names** (no slash, e.g. `my-app`) resolve to `./projects/<name>`.
+- **Absolute or relative paths** (e.g. `/home/user/my-app` or `../../other-app`) are used as-is.
+
+This merges the task branch into the default branch locally, uses the supplied message for the merge commit, and destroys the worktree. The user still needs to push to the remote manually.
 
 If the user declines, or wants to handle it themselves, skip merge and go to cleanup.
 
@@ -139,7 +144,7 @@ This destroys the herdr workspace, removes status files, and prunes the worktree
 | `rm_check_worker` | Get full details on a worker |
 | `rm_answer_worker` | Answer a blocked worker (after asking the user) |
 | `rm_wait_for_worker` | Register async watch for status change |
-| `rm_merge_task` | Merge a completed task's branch into default branch (only after user confirms) |
+| `rm_merge_task` | Merge a completed task's branch into default branch with a descriptive merge message (only after user confirms) |
 | `rm_cleanup_task` | Destroy workspace and remove status files |
 
 ### Worker tools (from rm-worker-ext extension, for workers only)

@@ -649,18 +649,23 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool?.({
     name: "rm_merge_task",
     label: "Merge task branch",
-    description: "Merge a completed task's branch into the default branch (local git merge). Only call after the user explicitly confirms they want to merge.",
-    promptSnippet: "Merge the task branch into the default branch, once the user confirms.",
+    description: "Merge a completed task's branch into the default branch (local git merge) with a descriptive merge commit message. Only call after the user explicitly confirms they want to merge.",
+    promptSnippet: "Merge the task branch into the default branch with a descriptive merge message, once the user confirms.",
     promptGuidelines: [
       "ALWAYS ask the user for explicit confirmation before calling this.",
+      "Generate a descriptive merge message from the original request, task summary, and implementation report. The subject must state the actual change; never use only the task ID, branch name, or a generic message such as 'Merge task'.",
       "Once merged, the worktree is destroyed — the branch's commits are now in the default branch.",
       "The user still needs to push to the remote manually after the merge.",
     ],
     parameters: Type.Object({
       taskId: Type.String({ description: "Task identifier to merge" }),
+      mergeMessage: Type.String({
+        description: "Descriptive git merge commit message explaining the actual change",
+        minLength: 1,
+      }),
     }),
     async execute(_toolCallId, params) {
-      const { taskId } = params;
+      const { taskId, mergeMessage } = params;
       const herdrMeta = join(rmStateDir, "herdr", `${taskId}.meta`);
       let projectDir = "";
       if (existsSync(herdrMeta)) {
@@ -671,7 +676,7 @@ export default function (pi: ExtensionAPI) {
           }
         }
       }
-      const result = runBin("rm-merge.sh", [taskId, projectDir]);
+      const result = runBin("rm-merge.sh", [taskId, projectDir, mergeMessage]);
       if (result.ok) {
         notifiedStatuses.delete(taskId);
         return {
