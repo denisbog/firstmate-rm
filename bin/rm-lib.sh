@@ -46,6 +46,24 @@ rm_task_done_report_file() {  # <task-id>
   printf '%s/%s.done-report' "$RM_STATUS_DIR" "$1"
 }
 
+# Append-only status transition log consumed by the notification poller.
+rm_task_statuslog_file() {  # <task-id>
+  printf '%s/%s.statuslog' "$RM_STATUS_DIR" "$1"
+}
+
+# Outbound (manager -> worker) delivery journal. Append-only JSONL events:
+#   {"id":..,"event":"sent","status":"verified|unverified|failed",...}
+#   {"id":..,"event":"consumed","ts":..}   (written by the worker extension)
+rm_task_outbox_file() {  # <task-id>
+  printf '%s/%s.outbox' "$RM_STATUS_DIR" "$1"
+}
+
+# Inbound journal written by the worker extension when pi receives user input
+# (including messages typed into the pane by the manager).
+rm_task_inbound_file() {  # <task-id>
+  printf '%s/%s.inbound' "$RM_STATUS_DIR" "$1"
+}
+
 # --- Identity ---
 
 rm_ensure_identity() {
@@ -72,28 +90,57 @@ rm_worker_identity() {  # <task-id>
 
 # --- Status file reading/writing ---
 
+# rm_status_rev <task-id> -> current revision number (0 if none)
+rm_status_rev() {
+  local task=$1 file rev
+  file=$(rm_task_status_file "$task")
+  [ -f "$file" ] || { printf '0'; return 0; }
+  rev=$(grep '^rev=' "$file" 2>/dev/null | head -1 | cut -d= -f2- || true)
+  case "$rev" in
+    ''|*[!0-9]*) printf '0' ;;
+    *) printf '%s' "$rev" ;;
+  esac
+}
+
 # rm_status_write <task-id> <status> [message...]
-# Atomically writes the status (overwrites).
+# Atomically writes the status (tmp file + rename) and appends an entry to the
+# task's append-only status log (state/workers/<task>.statuslog). The manager's
+# notification poller consumes the log, so two writes inside one poll interval
+# are never collapsed and a lost poll cannot lose a transition.
 rm_status_write() {
   local task=$1 status=$2
   shift 2
-  local file
+  local file statuslog rev ts tmp msg
   file=$(rm_task_status_file "$task")
   mkdir -p "$(dirname "$file")"
-  local tmp
+  statuslog=$(rm_task_statuslog_file "$task")
+  msg="$*"
+  rev=$(rm_status_rev "$task")
+  rev=$((rev + 1))
+  ts=$(date +%s)
   tmp=$(mktemp "$file.XXXXXX") || return 1
-  printf 'status=%s\n' "$status" > "$tmp"
+{
+  printf 'status=%s\n' "$status"
   if [ $# -gt 0 ]; then
-    printf 'message=%s\n' "$*" >> "$tmp"
+    printf 'message=%s\n' "$msg"
   fi
-  printf 'ts=%s\n' "$(date +%s)" >> "$tmp"
-  printf 'worker_id=%s\n' "$(rm_worker_identity "$task")" >> "$tmp"
-  mv -f "$tmp" "$file"
-  if [ $# -gt 0 ]; then
-    rm_log "status: $task -> $status ($*)"
-  else
-    rm_log "status: $task -> $status"
-  fi
+  printf 'ts=%s\n' "$ts"
+  printf 'rev=%s\n' "$rev"
+  printf 'worker_id=%s\n' "$(rm_worker_identity "$task")"
+} > "$tmp" || { rm -f "$tmp"; return 1; }
+mv -f "$tmp" "$file"
+# Append-only transition log (single line, atomic for pipes/files under 4k).
+if command -v jq >/dev/null 2>&1; then
+  jq -cn --arg task "$task" --arg status "$status" --arg message "$msg" \
+    --argjson ts "$ts" --argjson rev "$rev" \
+    '{task_id:$task, status:$status, message:$message, ts:$ts, rev:$rev}' >> "$statuslog" 2>/dev/null || \
+    rm_log_error "failed to append status log for $task (status=$status)"
+fi
+if [ $# -gt 0 ]; then
+  rm_log "status: $task -> $status ($*) [rev $rev]"
+else
+  rm_log "status: $task -> $status [rev $rev]"
+fi
 }
 
 # rm_status_append <task-id> <key>=<value>...
@@ -208,9 +255,35 @@ rm_cleanup_task() {  # <task-id>
   rm -f "$(rm_task_blocking_answer_file "$task")"
   rm -f "$(rm_task_done_report_file "$task")"
   rm -f "$(rm_task_lock_file "$task")"
+  rm -f "$(rm_task_statuslog_file "$task")"
+  rm -f "$(rm_task_outbox_file "$task")"
+  rm -f "$(rm_task_inbound_file "$task")"
   rm -f "$RM_STATUS_DIR/$task.session"
   rm -rf "$RM_DATA/$task"
+  rm_notify_clear_task "$task"
   rm_log "cleanup: removed all state for task $task"
+}
+
+# Drop all notification state for a task: poller cursor, watch, and any queue /
+# ack entries that belong to it. Safe to call when nothing exists.
+rm_notify_clear_task() {  # <task-id>
+  local task=$1 file lock_fd out
+  rm_notify_ensure_dirs
+  rm -f "$(rm_notify_task_state_file "$task")" "$(rm_notify_watch_file "$task")"
+  command -v jq >/dev/null 2>&1 || return 0
+  exec {lock_fd}>"$RM_NOTIFY_LOCK" || return 0
+  flock "$lock_fd" 2>/dev/null || true
+  for file in "$RM_NOTIFY_QUEUE" "$RM_NOTIFY_ACKS"; do
+    [ -f "$file" ] || continue
+    out=$(mktemp "$file.XXXXXX") || continue
+    if jq -c --arg t "$task" 'select(.task_id != $t)' "$file" > "$out" 2>/dev/null; then
+      mv -f "$out" "$file"
+    else
+      rm -f "$out"
+    fi
+  done
+  exec {lock_fd}>&-
+  return 0
 }
 
 # --- All known tasks ---
@@ -399,3 +472,199 @@ rm_default_branch() {  # <dir>
 }
 
 # --- git project detection (continued) ---
+
+# --- Herdr CLI compatibility (herdr >= 0.9.5 uses positional pane arguments) ---
+#
+# 0.9.5 syntax:
+#   herdr pane send-text <PANE_ID> <TEXT>
+#   herdr pane send-keys <PANE_ID> <KEY>...
+#   herdr pane run      <PANE_ID> <COMMAND...>      # text + Enter
+#   herdr pane read     <PANE_ID> [--lines N]
+#   herdr agent prompt  <TARGET> <TEXT>             # bracketed paste + Enter
+# Legacy syntax (older herdr): pane send-text --pane <PANE_ID> <TEXT>,
+# pane send-key --pane <PANE_ID> --key <KEY>, pane capture --pane ...
+# The helpers below probe both styles and never swallow failures silently.
+
+# Return 0 when a herdr response is an error/usage payload rather than a result.
+rm_herdr_is_error_response() {
+  local out=$1 first
+  first=$(printf '%s' "$out" | sed -n '/./{p;q;}')
+  case "$first" in
+    '{"error"'*|'{ "error"'*|*'"error":{"code"'*) return 0 ;;
+  esac
+  case "$out" in
+    'herdr '*" commands:"*) return 0 ;;
+  esac
+  return 1
+}
+
+# rm_herdr_call <args...> - like rm_herdr_cli but fails loudly.
+# Prints the raw successful response on stdout; logs errors with the CLI reply.
+rm_herdr_call() {
+  local out rc
+  rc=0
+  out=$(rm_herdr_cli "$@" 2>&1) || rc=$?
+  if [ "$rc" -ne 0 ] || rm_herdr_is_error_response "$out"; then
+    rm_log_error "herdr $* failed (exit $rc): $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-500)"
+    return 1
+  fi
+  printf '%s\n' "$out"
+}
+
+# rm_herdr_pane_style -> "positional" (>=0.9.5) or "flag" (legacy --pane).
+rm_herdr_pane_style() {
+  if [ -n "${RM_HERDR_PANE_STYLE:-}" ]; then
+    printf '%s' "$RM_HERDR_PANE_STYLE"
+    return 0
+  fi
+  local help_out
+  help_out=$(rm_herdr_cli pane send-text --help 2>&1 || true)
+  case "$help_out" in
+    *"send-text <PANE_ID> <TEXT>"*|*"send-text <pane_id> <text>"*) printf 'positional' ;;
+    *"--pane"*) printf 'flag' ;;
+    *) printf 'positional' ;;
+  esac
+}
+
+# Send literal text (no Enter) to a pane, trying both argument styles.
+rm_herdr_pane_send_text() {  # <pane-id> <text>
+  local pane=$1 text=$2 out rc
+  rc=0
+  out=$(rm_herdr_cli pane send-text "$pane" "$text" 2>&1) || rc=$?
+  if [ "$rc" -eq 0 ] && ! rm_herdr_is_error_response "$out"; then return 0; fi
+  local err1="positional exit=$rc: $out"
+  rc=0
+  out=$(rm_herdr_cli pane send-text --pane "$pane" "$text" 2>&1) || rc=$?
+  if [ "$rc" -eq 0 ] && ! rm_herdr_is_error_response "$out"; then return 0; fi
+  rm_log_error "herdr pane send-text failed for pane $pane [$err1] [legacy exit=$rc: $out]"
+  return 1
+}
+
+# Send a logical key (enter, esc, ctrl+c, ...) to a pane.
+rm_herdr_pane_send_keys() {  # <pane-id> <key>
+  local pane=$1 key=$2 out rc
+  rc=0
+  out=$(rm_herdr_cli pane send-keys "$pane" "$key" 2>&1) || rc=$?
+  if [ "$rc" -eq 0 ] && ! rm_herdr_is_error_response "$out"; then return 0; fi
+  local err1="positional exit=$rc: $out"
+  rc=0
+  out=$(rm_herdr_cli pane send-key --pane "$pane" --key "$key" 2>&1) || rc=$?
+  if [ "$rc" -eq 0 ] && ! rm_herdr_is_error_response "$out"; then return 0; fi
+  rm_log_error "herdr pane send-keys failed for pane $pane key '$key' [$err1] [legacy exit=$rc: $out]"
+  return 1
+}
+
+# Run a command line in a shell pane (text + Enter, 0.9.5 positional form).
+rm_herdr_pane_run() {  # <pane-id> <text>
+  local pane=$1 text=$2 out rc
+  rc=0
+  out=$(rm_herdr_cli pane run "$pane" "$text" 2>&1) || rc=$?
+  if [ "$rc" -eq 0 ] && ! rm_herdr_is_error_response "$out"; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  local err1="positional exit=$rc: $out"
+  rc=0
+  out=$(rm_herdr_cli pane run --pane "$pane" --cmd "$text" 2>&1) || rc=$?
+  if [ "$rc" -eq 0 ] && ! rm_herdr_is_error_response "$out"; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  rm_log_error "herdr pane run failed for pane $pane [$err1] [legacy exit=$rc: $out]"
+  return 1
+}
+
+# Submit text + Enter to a coding-agent pane. This is the preferred delivery
+# path for manager -> worker messages: herdr honours the pane's bracketed paste
+# mode, so multi-line text is submitted as one prompt and it rejects prompts to
+# an agent that is sitting in an approval/question dialog (agent_blocked).
+rm_herdr_agent_prompt() {  # <pane-id> <text>
+  local pane=$1 text=$2 out rc
+  rc=0
+  # No --timeout here: on herdr 0.9.5 --timeout requires --wait, and --wait
+  # would block until the agent settles (possibly minutes). Plain `agent prompt`
+  # returns once the text and the encoded Enter were written.
+  out=$(rm_herdr_cli agent prompt "$pane" "$text" 2>&1) || rc=$?
+  if [ "$rc" -eq 0 ] && ! rm_herdr_is_error_response "$out"; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  rm_log_error "herdr agent prompt failed for pane $pane (exit $rc): $out"
+  return 1
+}
+
+# Read pane output; 0.9.5 `pane read <id>` with legacy `pane capture` fallback.
+rm_herdr_pane_read() {  # <pane-id> [lines]
+  local pane=$1 lines=${2:-200} out rc
+  rc=0
+  out=$(rm_herdr_cli pane read "$pane" --format text --lines "$lines" 2>&1) || rc=$?
+  if [ "$rc" -eq 0 ] && ! rm_herdr_is_error_response "$out"; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  local err1="positional exit=$rc: $out"
+  rc=0
+  out=$(rm_herdr_cli pane capture --pane "$pane" --lines "$lines" 2>&1) || rc=$?
+  if [ "$rc" -eq 0 ] && ! rm_herdr_is_error_response "$out"; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  rm_log_error "herdr pane read failed for pane $pane [$err1] [legacy exit=$rc: $out]"
+  return 1
+}
+
+# Return 0 when herdr recognizes a coding agent in the pane.
+rm_herdr_agent_present() {  # <pane-id>
+  local pane=$1 out rc
+  rc=0
+  out=$(rm_herdr_cli agent get "$pane" 2>&1) || rc=$?
+  [ "$rc" -eq 0 ] && ! rm_herdr_is_error_response "$out"
+}
+
+# --- Notification queue (worker -> manager) ---
+#
+# state/notify/queue.jsonl   append-only notifications, each with a unique id
+# state/notify/acked.jsonl   append-only delivery acks written by the manager
+# state/notify/tasks/*.json  per-task poller cursor + last-notified signature
+# state/notify/watches/*.json pending rm_wait_for_worker watches (survive
+#                             manager restarts, so a watch can be re-armed)
+RM_NOTIFY_DIR="$RM_STATE/notify"
+RM_NOTIFY_QUEUE="$RM_NOTIFY_DIR/queue.jsonl"
+RM_NOTIFY_ACKS="$RM_NOTIFY_DIR/acked.jsonl"
+RM_NOTIFY_LOCK="$RM_NOTIFY_DIR/poll.lock"
+
+rm_notify_ensure_dirs() {
+  mkdir -p "$RM_NOTIFY_DIR/tasks" "$RM_NOTIFY_DIR/watches"
+}
+
+rm_notify_task_state_file() {  # <task-id>
+  printf '%s/tasks/%s.json' "$RM_NOTIFY_DIR" "$1"
+}
+
+rm_notify_watch_file() {  # <task-id>
+  printf '%s/watches/%s.json' "$RM_NOTIFY_DIR" "$1"
+}
+
+# --- Outbound / inbound journals (manager -> worker delivery) ---
+
+# Append one JSON event line to a task's outbox journal.
+rm_outbox_append() {  # <task-id> <json-line>
+  local task=$1 json=$2 file
+  file=$(rm_task_outbox_file "$task")
+  mkdir -p "$(dirname "$file")"
+  printf '%s\n' "$json" >> "$file"
+}
+
+# Append one JSON event line to a task's inbound journal.
+rm_inbound_append() {  # <task-id> <json-line>
+  local task=$1 json=$2 file
+  file=$(rm_task_inbound_file "$task")
+  mkdir -p "$(dirname "$file")"
+  printf '%s\n' "$json" >> "$file"
+}
+
+# rm_make_msg_id -> short unique id used to correlate a sent message with the
+# worker's inbound journal entry ("consumed" ack).
+rm_make_msg_id() {
+  printf 'rm-msg-%s-%s-%s' "$(date +%s)" "$$" "$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d ' ' || echo "$RANDOM")"
+}

@@ -17,7 +17,7 @@
 #   rm-status.sh write-pr-info <task-id> <url> [description...]
 #   rm-status.sh read-pr-url <task-id>
 #   rm-status.sh list [<status>]
-#   rm-status.sh wait-for <task-id> <status> [timeout-seconds]
+#   rm-status.sh view [--json]               Dashboard: status, notified, watch, delivery
 #   rm-status.sh cleanup <task-id>
 
 set -eu
@@ -45,7 +45,143 @@ usage() {
   echo "  write-pr-info <task-id> <url> [desc]     Write PR info"
   echo "  read-pr-url <task-id>                    Read PR URL"
   echo "  list [<status>]                          List tasks (optionally filtered by status)"
+  echo "  view [--json]                            Dashboard: status, notification delivery, watch, outbound"
   echo "  cleanup <task-id>                        Remove all state for a task"
+}
+
+
+# --- view: per-task notification / delivery dashboard -----------------------
+rm_view_epoch_to_hm() {  # <epoch-seconds> -> HH:MM:SS (local)
+  local ts=$1
+  case "$ts" in
+    ''|*[!0-9]*) printf '-' ;;
+    *) date -d "@$ts" +%H:%M:%S 2>/dev/null || printf '%s' "$ts" ;;
+  esac
+}
+
+rm_view_age() {  # <epoch-seconds> -> human age
+  local ts=$1 now age
+  case "$ts" in
+    ''|*[!0-9]*) printf '-'; return 0 ;;
+  esac
+  now=$(date +%s)
+  age=$((now - ts))
+  [ "$age" -lt 0 ] && age=0
+  if [ "$age" -lt 60 ]; then printf '%ss' "$age"
+  elif [ "$age" -lt 3600 ]; then printf '%sm' "$((age / 60))"
+  elif [ "$age" -lt 86400 ]; then printf '%sh' "$((age / 3600))"
+  else printf '%sd' "$((age / 86400))"
+  fi
+}
+
+# Fold a task's outbox journal into one human summary of the last message.
+rm_view_outbound() {  # <task-id>
+  local task=$1 file
+  file=$(rm_task_outbox_file "$task")
+  [ -s "$file" ] || { printf -- '-'; return 0; }
+  jq -rs '
+    (map(select(.event == "sent" or .event == "failed")) | last) as $last
+    | if $last == null then "-"
+      else
+        (map(select(.event == "consumed" and .id == $last.id)) | length) as $consumed
+        | [
+            ($last.event + ":" + ($last.status // "?")),
+            (if $last.event == "sent" then (if $consumed > 0 then "consumed" else "NOT-consumed" end) else "undelivered" end),
+            ("ts=" + (($last.ts // 0) | tostring)),
+            ("id=" + ($last.id // "?"))
+          ] | join(" ")
+      end
+  ' "$file" 2>/dev/null || printf 'journal-unreadable'
+}
+
+# Fold the worker's inbound journal to show whether it saw the last message.
+rm_view_inbound_last() {  # <task-id>
+  local task=$1 file
+  file=$(rm_task_inbound_file "$task")
+  [ -s "$file" ] || { printf -- '-'; return 0; }
+  jq -rs '(last) | if . == null then "-" else ((.ts // 0) | tostring) end' "$file" 2>/dev/null || printf '-'
+}
+
+cmd_view() {
+  local json=0
+  [ "${1:-}" = "--json" ] && json=1
+  local tasks task
+  tasks=$(rm_list_tasks)
+  if [ -z "$tasks" ]; then
+    [ "$json" -eq 1 ] && printf '{}\n' || echo "No workers found."
+    return 0
+  fi
+
+  local acked_map="{}"
+  [ -s "$RM_NOTIFY_ACKS" ] && acked_map=$(jq -s 'map({key: .id, value: true}) | from_entries' "$RM_NOTIFY_ACKS" 2>/dev/null || printf '{}')
+
+  if [ "$json" -eq 0 ]; then
+    printf '%-22s %-10s %-4s %-5s %-30s %-18s %s\n' TASK STATUS REV AGE NOTIFIED WATCH OUTBOUND
+  fi
+
+  while IFS= read -r task; do
+    [ -n "$task" ] || continue
+    local status message ts rev state notified_sig notified_status notified_at watch pending outbound inbound
+    status=$(rm_status_field "$task" status 2>/dev/null || printf 'unknown')
+    message=$(rm_status_field "$task" message 2>/dev/null || printf '')
+    ts=$(rm_status_field "$task" ts 2>/dev/null || printf '0')
+    rev=$(rm_status_field "$task" rev 2>/dev/null || printf '0')
+    state=$(rm_notify_task_state_file "$task")
+    notified_status=""; notified_at=0; notified_sig=""
+    if [ -s "$state" ]; then
+      IFS=$'\t' read -r notified_status notified_at notified_sig < <(
+        jq -r '[(.notified_status // ""), (.notified_at // 0), (.notified_sig // "")] | @tsv' "$state" 2>/dev/null
+      ) || true
+    fi
+    pending=0
+    if [ -s "$RM_NOTIFY_QUEUE" ]; then
+      pending=$(jq -r --argjson acked "$acked_map" --arg t "$task" \
+        'select(.task_id == $t and $acked[.id] != true) | .id' "$RM_NOTIFY_QUEUE" 2>/dev/null | wc -l | tr -d ' ')
+    fi
+    watch="-"
+    local wf
+    wf=$(rm_notify_watch_file "$task")
+    if [ -s "$wf" ]; then
+      local wt wc_at wdone
+      IFS=$'\t' read -r wt wc_at wdone < <(jq -r '[(.target // "?"), (.created_at // 0), ((.done // false) | tostring)] | @tsv' "$wf" 2>/dev/null) || true
+      [ "$wdone" = "true" ] || watch="$wt ($(rm_view_age "$((wc_at / 1000))"))"
+    fi
+    outbound=$(rm_view_outbound "$task")
+    inbound=$(rm_view_inbound_last "$task")
+
+    if [ "$json" -eq 1 ]; then
+      jq -cn --arg task "$task" --arg status "$status" --arg message "$message" \
+        --argjson ts "${ts:-0}" --argjson rev "${rev:-0}" \
+        --arg notified_status "$notified_status" --argjson notified_at "${notified_at:-0}" \
+        --argjson pending "$pending" --arg watch "$watch" --arg outbound "$outbound" \
+        --arg inbound "$inbound" \
+        '{task_id:$task, status:$status, message:$message, ts:$ts, rev:$rev,
+          notified_status:(if $notified_status == "" then null else $notified_status end),
+          notified_at:$notified_at, pending_notifications:$pending,
+          watch:(if $watch == "-" then null else $watch end),
+          outbound:$outbound, worker_inbound_last_ts:$inbound}'
+    else
+      local notified_str
+      if [ -n "$notified_status" ]; then
+        notified_str="$notified_status@$(rm_view_epoch_to_hm "$((notified_at / 1000))")"
+      else
+        notified_str="-"
+      fi
+      [ "$pending" -gt 0 ] && notified_str="$notified_str pending=$pending"
+      printf '%-22s %-10s %-4s %-5s %-30s %-18s %s\n' \
+        "$task" "$status" "$rev" "$(rm_view_age "$ts")" "$notified_str" "$watch" "$outbound"
+    fi
+  done <<<"$tasks"
+
+  if [ "$json" -eq 0 ]; then
+    local pend
+    pend=$("$SCRIPT_DIR/rm-notify.sh" pending 2>/dev/null || true)
+    if [ -n "$pend" ]; then
+      echo ""
+      echo "Pending notifications (not yet delivered to the manager):"
+      printf '%s\n' "$pend" | sed 's/^/  /'
+    fi
+  fi
 }
 
 case "${1:-help}" in
@@ -116,6 +252,10 @@ case "${1:-help}" in
     else
       rm_list_tasks
     fi
+    ;;
+  view)
+    shift || true
+    cmd_view "$@"
     ;;
   # wait-for is intentionally absent. Use the extension's async polling
   # (rm-watch.ts) instead of blocking the agent. The extension registers a

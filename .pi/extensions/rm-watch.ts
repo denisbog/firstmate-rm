@@ -1,45 +1,65 @@
 // firstmate-rm watcher extension for the main Pi agent.
 //
-// Monitors filesystem status files from worker pi agents and:
-//   - Shows notifications when status changes
-//   - Detects "blocked" status, extracts the question, presents to user
-//   - Detects "completed" status, extracts done report and last message
-//   - Provides tools for the main agent to spawn workers, check status,
-//     send answers, and manage the workflow lifecycle
+// Worker -> manager notifications are durable, not poller-memory:
+//   - workers append every status write to state/workers/<task>.statuslog
+//   - `bin/rm-notify.sh poll` turns unseen log entries + pending watches into
+//     entries in state/notify/queue.jsonl (id, prev_status -> status, message,
+//     full notification text)
+//   - this extension polls that script, delivers pending entries through
+//     pi.sendUserMessage(), and records an ack per entry in
+//     state/notify/acked.jsonl
+//   - unacked entries survive restarts and are retried, so a missed poll or a
+//     crashed manager cannot lose a completion
+//
+// It also provides the manager tools: spawn status, check worker, answer
+// worker (writes the answer file AND messages the worker's pane), async
+// status watches (re-armed on disk), merge, and cleanup.
 
 import {
   existsSync,
   mkdirSync,
   readFileSync,
   writeFileSync,
+  appendFileSync,
   readdirSync,
-  statSync,
-  unlinkSync,
+  renameSync,
 } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { Box, Container, Text, type Component } from "@earendil-works/pi-tui";
+import { Box, Text, type Component } from "@earendil-works/pi-tui";
 
 const extensionFile = fileURLToPath(import.meta.url);
 const extensionDir = dirname(extensionFile);
 const root = resolve(extensionDir, "../..");
-const rmHome = process.env.RM_HOME || root;
+// Prefer an explicit RM_HOME only when it actually contains the rm scripts.
+// A manager process may inherit RM_HOME pointing at another checkout; using it
+// here would mix this extension with scripts that do not match it.
+const envHome = process.env.RM_HOME;
+const rmHome = envHome && existsSync(join(envHome, "bin", "rm-notify.sh")) ? envHome : root;
 const rmStateDir = process.env.RM_STATE_OVERRIDE || join(rmHome, "state");
 const rmBin = join(rmHome, "bin");
 const workersDir = join(rmStateDir, "workers");
+const notifyDir = join(rmStateDir, "notify");
+const queueFile = join(notifyDir, "queue.jsonl");
+const acksFile = join(notifyDir, "acked.jsonl");
+const watchesDir = join(notifyDir, "watches");
 
 // Known statuses and their visual meanings
 type WorkerStatus = "spawned" | "working" | "blocked" | "completed" | "failed" | "unknown";
 
-interface WorkerState {
-  taskId: string;
-  status: WorkerStatus;
-  message: string;
-  lastSeenTs: number;
-  notificationSent: boolean;
+interface QueueEntry {
+  id: string;
+  task_id: string;
+  kind: string;
+  prev_status: string;
+  status: string;
+  sig: string;
+  text: string;
+  ts: number;
+  attempts?: number;
 }
 
 interface RenderState {
@@ -47,7 +67,10 @@ interface RenderState {
   rows: Component[];
 }
 
-// Helper: read a field from a status file
+// ---------------------------------------------------------------------------
+// status file helpers
+// ---------------------------------------------------------------------------
+
 function readStatusField(taskId: string, field: string): string | null {
   const file = join(workersDir, `${taskId}.status`);
   if (!existsSync(file)) return null;
@@ -60,30 +83,25 @@ function readStatusField(taskId: string, field: string): string | null {
   return null;
 }
 
-// Helper: read the last message file
 function readLastMessage(taskId: string): string {
   const file = join(workersDir, `${taskId}.lastmsg`);
   if (!existsSync(file)) return "(no message)";
   return readFileSync(file, "utf8").trim();
 }
 
-// Helper: read the done report file
 function readDoneReport(taskId: string): string {
   const file = join(workersDir, `${taskId}.done-report`);
   if (!existsSync(file)) return "(no report)";
   return readFileSync(file, "utf8").trim();
 }
 
-// Helper: read the blocking question file
 function readBlockingQuestion(taskId: string): string | null {
   const file = join(workersDir, `${taskId}.blocking-question`);
   if (!existsSync(file)) return null;
-  return readFileSync(file, "utf8").trim();
+  const text = readFileSync(file, "utf8").trim();
+  return text.length > 0 ? text : null;
 }
 
-
-
-// Helper: list all known tasks
 function listTasks(): string[] {
   if (!existsSync(workersDir)) return [];
   return readdirSync(workersDir)
@@ -91,25 +109,82 @@ function listTasks(): string[] {
     .map((f) => f.slice(0, -7));
 }
 
-// Helper: read current status
 function readStatus(taskId: string): WorkerStatus {
   const raw = readStatusField(taskId, "status") as WorkerStatus | null;
   return raw || "unknown";
 }
 
-// Helper: read message from status
 function readStatusMessage(taskId: string): string {
   return readStatusField(taskId, "message") || "";
 }
 
-// Helper: timestamp of last modification
-function statusTimestamp(taskId: string): number {
-  const file = join(workersDir, `${taskId}.status`);
-  if (!existsSync(file)) return 0;
-  return statSync(file).mtimeMs;
+// ---------------------------------------------------------------------------
+// notification queue / ack helpers
+// ---------------------------------------------------------------------------
+
+function readJsonLines(file: string): any[] {
+  if (!existsSync(file)) return [];
+  const out: any[] = [];
+  for (const line of readFileSync(file, "utf8").split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      out.push(JSON.parse(trimmed));
+    } catch {
+      // Ignore a torn last line; the writer appends whole lines only.
+    }
+  }
+  return out;
 }
 
-// Helper: run a bin script
+function readAckedIds(): Set<string> {
+  return new Set<string>(readJsonLines(acksFile).map((e) => String(e.id)));
+}
+
+function readPending(): QueueEntry[] {
+  const acked = readAckedIds();
+  return readJsonLines(queueFile)
+    .filter((e) => e && typeof e.id === "string" && !acked.has(e.id))
+    .sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0)) as QueueEntry[];
+}
+
+function ackNotification(entry: QueueEntry, error?: string) {
+  mkdirSync(notifyDir, { recursive: true });
+  appendFileSync(
+    acksFile,
+    `${JSON.stringify({
+      id: entry.id,
+      task_id: entry.task_id,
+      ts: Date.now(),
+      delivered: !error,
+      error: error ?? null,
+    })}\n`,
+    "utf8",
+  );
+}
+
+// Pending notifications for one task (used by rm_check_worker).
+function pendingForTask(taskId: string): QueueEntry[] {
+  return readPending().filter((e) => e.task_id === taskId);
+}
+
+// Last outbound (manager -> worker) delivery state for one task.
+function outboundSummary(taskId: string): string {
+  const file = join(workersDir, `${taskId}.outbox`);
+  const events = readJsonLines(file);
+  if (events.length === 0) return "no messages sent to this worker";
+  const sends = events.filter((e) => e.event === "sent" || e.event === "failed");
+  if (sends.length === 0) return "no messages sent to this worker";
+  const last = sends[sends.length - 1];
+  const consumed = events.some((e) => e.event === "consumed" && e.id === last.id);
+  const state = last.event === "failed" ? "DELIVERY FAILED" : consumed ? "consumed by worker" : "delivered (not yet consumed by pi)";
+  return `${state} — msg ${last.id} via ${last.via ?? "?"} at ${new Date((last.ts ?? 0) * 1000).toLocaleTimeString()}`;
+}
+
+// ---------------------------------------------------------------------------
+// bin helpers
+// ---------------------------------------------------------------------------
+
 function runBin(script: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
   const result = spawnSync("bash", [join(rmBin, script), ...args], {
     cwd: rmHome,
@@ -123,177 +198,107 @@ function runBin(script: string, args: string[]): { ok: boolean; stdout: string; 
   };
 }
 
-// FollowUp queue guard: tracks whether a followUp is already pending so the
-// poll loop doesn't spam the agent with concurrent followUp messages.
-let followUpPending = false;
-let followUpTimeout: ReturnType<typeof setTimeout> | null = null;
-
-// Reset the followUp guard (called after delivery settles or on timeout).
-function resetFollowUpGuard() {
-  followUpPending = false;
-  if (followUpTimeout) {
-    clearTimeout(followUpTimeout);
-    followUpTimeout = null;
-  }
+function atomicWriteFile(path: string, content: string) {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmp, content, "utf8");
+  renameSync(tmp, path);
 }
 
-// Notify the main agent via followUp message. Uses a guard to prevent
-// sending while a previous followUp is still being processed.
-// A safety timeout resets the guard after 10s to prevent lockups.
-// Errors are silently swallowed since this is best-effort background polling.
-function notifyAgent(pi: ExtensionAPI, message: string, _type: "info" | "warning" | "error" = "info") {
-  const send = pi.sendUserMessage;
-  if (typeof send !== "function") return;
-  if (followUpPending) return;  // don't stack followUps
-  followUpPending = true;
-  followUpTimeout = setTimeout(resetFollowUpGuard, 10_000);
-  try {
-    const promise = send(`[RM-NOTIFICATION] ${message}`, { deliverAs: "followUp" });
-    if (promise && typeof promise.catch === "function") {
-      promise
-        .then(resetFollowUpGuard)
-        .catch(resetFollowUpGuard);
-    } else {
-      resetFollowUpGuard();
+// ---------------------------------------------------------------------------
+// delivery of queued notifications
+// ---------------------------------------------------------------------------
+
+const ACK_TIMEOUT_MS = 20_000;
+let inFlight: { id: string; startedAt: number } | null = null;
+let attemptCount = 0;
+
+function deliverPending(pi: ExtensionAPI) {
+  if (typeof pi.sendUserMessage !== "function") return;
+
+  if (inFlight) {
+    if (Date.now() - inFlight.startedAt < ACK_TIMEOUT_MS) return; // still pending
+    console.error(
+      `[rm] warning: no delivery ack for notification ${inFlight.id} after ${ACK_TIMEOUT_MS}ms; retrying (at-least-once delivery, id is in the text)`,
+    );
+    inFlight = null;
+  }
+
+  const pending = readPending();
+  if (pending.length === 0) return;
+
+  const entry = pending[0];
+  inFlight = { id: entry.id, startedAt: Date.now() };
+  const message = `[RM-NOTIFICATION ${entry.id}] ${entry.text}`;
+
+  const done = (error?: string) => {
+    if (error) {
+      attemptCount += 1;
+      if (attemptCount <= 3) {
+        console.error(`[rm] warning: notification ${entry.id} delivery failed (attempt ${attemptCount}): ${error}`);
+      }
+      inFlight = null; // leave unacked -> retried on the next poll
+      return;
     }
-  } catch {
-    resetFollowUpGuard();
+    ackNotification(entry);
+    inFlight = null;
+    // Deliver the next pending entry right away (one per call to stay ordered).
+    if (readPending().length > 0) setTimeout(() => deliverPending(pi), 0);
+  };
+
+  try {
+    const maybePromise = (pi.sendUserMessage as any)(message, { deliverAs: "followUp" });
+    if (maybePromise && typeof maybePromise.then === "function") {
+      maybePromise.then(() => done(), (err: any) => done(String(err?.message ?? err)));
+    } else {
+      done();
+    }
+  } catch (e: any) {
+    done(String(e?.message ?? e));
   }
 }
+
+// ---------------------------------------------------------------------------
+// extension
+// ---------------------------------------------------------------------------
 
 export default function (pi: ExtensionAPI) {
-  // Track which status notifications we've already sent
-  const notifiedStatuses = new Map<string, string>(); // taskId -> status
-  const knownWorkers = new Map<string, WorkerState>();
-
-  // Non-blocking status watches: taskId -> { targetStatus, callback }
-  // Registered by rm_wait_for_worker, checked every poll cycle.
-  // When the target status is detected, the callback fires a followUp
-  // notification and the watch is removed.
-  interface StatusWatch {
-    targetStatus: string;
-    startedAt: number;
-    timeoutMs: number;
-    fired: boolean;
-  }
-  const statusWatches = new Map<string, StatusWatch>();
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let paused = false;
+  let stopped = false;
 
   // Debounce "Ready for new orders" so it fires at most once every 30s,
   // and only when no workers are active (all done or no tasks).
   const MIN_READY_INTERVAL = 30_000;
   let lastReadyNotification = 0;
 
-  // Polling interval
-  let pollTimer: ReturnType<typeof setInterval> | null = null;
-  let paused = false;
-
   // Render state for status tool
   const renderState: RenderState = { rows: [] };
 
   // --- Polling function ---
   function pollWorkers() {
-    if (paused) return;
-    const tasks = listTasks();
-    const now = Date.now();
-
-    // Phase 1: detect status transitions and fire notifications
-    for (const taskId of tasks) {
-      const status = readStatus(taskId);
-      const message = readStatusMessage(taskId);
-      const prevStatus = notifiedStatuses.get(taskId);
-
-      if (status !== prevStatus && status !== "unknown") {
-        notifiedStatuses.set(taskId, status);
-
-        switch (status) {
-          case "blocked": {
-            const question = readBlockingQuestion(taskId);
-            const qText = question ? `\nQuestion: ${question}` : "";
-            notifyAgent(
-              pi,
-              `Worker "${taskId}" is BLOCKED.${qText}\n\nUse rm_check_worker to review the question and rm_answer_worker to provide guidance.`,
-              "warning",
-            );
-            break;
-          }
-          case "completed": {
-            const lastMsg = readLastMessage(taskId);
-            const report = readDoneReport(taskId);
-            const reportText = report.length > 0 ? `\nReport: ${report}` : "";
-            notifyAgent(
-              pi,
-              `Worker "${taskId}" COMPLETED.${reportText}\n\nLast message:\n${lastMsg}`,
-              "info",
-            );
-            break;
-          }
-          case "failed": {
-            notifyAgent(
-              pi,
-              `Worker "${taskId}" FAILED.\nMessage: ${message}`,
-              "error",
-            );
-            break;
-          }
-
-          case "working": {
-            if (prevStatus === "spawned") {
-              notifyAgent(
-                pi,
-                `Worker "${taskId}" is now actively working.`,
-                "info",
-              );
-            }
-            break;
-          }
-        }
-      }
+    if (paused || stopped) return;
+    // Turn status transitions / watches into queued notifications. The script
+    // is the single source of truth (shared with bin/rm-status.sh and the
+    // self-test), so detection cannot drift between CLI and extension.
+    const poll = runBin("rm-notify.sh", ["poll", "--quiet"]);
+    if (!poll.ok) {
+      console.error(`[rm] warning: rm-notify.sh poll failed: ${poll.stderr || poll.stdout}`);
     }
-
-    // Phase 2: check non-blocking status watches (registered by rm_wait_for_worker)
-    for (const [taskId, watch] of statusWatches) {
-      if (watch.fired) continue;
-
-      // Check timeout
-      if (now - watch.startedAt > watch.timeoutMs) {
-        watch.fired = true;
-        statusWatches.delete(taskId);
-        notifyAgent(
-          pi,
-          `Watch timeout: Worker "${taskId}" did not reach status "${watch.targetStatus}" within ${Math.floor(watch.timeoutMs / 1000)}s (last status: ${readStatus(taskId)}).`,
-          "warning",
-        );
-        continue;
-      }
-
-      // Check if target status reached
-      const currentStatus = readStatus(taskId);
-      if (currentStatus === watch.targetStatus) {
-        watch.fired = true;
-        statusWatches.delete(taskId);
-        const msg = readStatusMessage(taskId);
-        notifyAgent(
-          pi,
-          `Worker "${taskId}" reached status "${watch.targetStatus}".\nMessage: ${msg}`,
-          "info",
-        );
-      }
-    }
+    deliverPending(pi);
   }
 
-  // --- Start/stop polling ---
   function startPolling() {
+    mkdirSync(workersDir, { recursive: true });
+    mkdirSync(watchesDir, { recursive: true });
+    // Always poll once on entry: surfaces a terminal state that was written
+    // before this manager started (the old code seeded a baseline and swallowed
+    // it) and retries delivery of anything still unacked. At module-load time
+    // sendUserMessage may not be ready yet; session_start runs this again.
+    pollWorkers();
     if (pollTimer) return;
-    // Initial poll
-    const tasks = listTasks();
-    for (const taskId of tasks) {
-      const status = readStatus(taskId);
-      if (status !== "unknown") {
-        notifiedStatuses.set(taskId, status);
-      }
-    }
     pollTimer = setInterval(pollWorkers, 2000);
-    pollTimer.unref();
+    pollTimer.unref?.();
   }
 
   function stopPolling() {
@@ -304,22 +309,24 @@ export default function (pi: ExtensionAPI) {
   }
 
   // --- Lifecycle ---
-  pi.on?.("session_start", (_event, ctx) => {
+  pi.on?.("session_start", () => {
+    stopped = false;
     mkdirSync(workersDir, { recursive: true });
     startPolling();
   });
 
   pi.on?.("session_shutdown", () => {
+    // After replacement/reload the captured pi object is stale; stop touching it.
+    stopped = true;
     stopPolling();
   });
 
   // When the agent finishes processing and becomes truly idle with no workers
   // active, signal readiness via a passive UI notification. Debounced to 30s.
-  pi.on?.("agent_settled", (_event, ctx) => {
+  pi.on?.("agent_settled", (_event: any, ctx: any) => {
     const now = Date.now();
     if (now - lastReadyNotification < MIN_READY_INTERVAL) return;
-    if (!ctx.isIdle()) return;
-    // Only notify when no workers are running
+    if (!ctx?.isIdle?.()) return;
     const tasks = listTasks();
     if (tasks.length > 0) return;
     lastReadyNotification = now;
@@ -328,28 +335,19 @@ export default function (pi: ExtensionAPI) {
 
   // --- Commands ---
 
-  // /rm-status - show all worker statuses
+  // /rm-status - per-task status, notification delivery, watch state
   pi.registerCommand?.("rm-status", {
-    description: "Show all known worker agents and their current status",
+    description: "Show worker status, notification delivery state, watches and outbound messages",
     handler: async (_args, ctx) => {
-      const tasks = listTasks();
-      if (tasks.length === 0) {
-        ctx.ui.notify("No workers found", "info");
-        return;
+      const result = runBin("rm-status.sh", ["view"]);
+      if (result.ok) {
+        ctx.ui.notify(result.stdout || "No workers found.", "info");
+      } else {
+        ctx.ui.notify(`rm-status failed: ${result.stderr || result.stdout}`, "error");
       }
-      const lines: string[] = [];
-      for (const taskId of tasks) {
-        const status = readStatus(taskId);
-        const msg = readStatusMessage(taskId);
-        let line = `  ${taskId}: ${status}`;
-        if (msg) line += ` (${msg})`;
-        lines.push(line);
-      }
-      ctx.ui.notify(`Workers:\n${lines.join("\n")}`, "info");
     },
   });
 
-  // /rm-spawn <task-id> <project-dir> - spawn a worker
   // /rm-cleanup <task-id> - clean up a completed task
   pi.registerCommand?.("rm-cleanup", {
     description: "Clean up a completed task's workspace and status files",
@@ -359,7 +357,6 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify("Usage: /rm-cleanup <task-id>", "warning");
         return;
       }
-      // Try to get project dir from herdr meta
       const herdrMeta = join(rmStateDir, "herdr", `${taskId}.meta`);
       let projectDir = "";
       if (existsSync(herdrMeta)) {
@@ -377,7 +374,6 @@ export default function (pi: ExtensionAPI) {
       const result = runBin("rm-cleanup.sh", args_list);
       if (result.ok) {
         ctx.ui.notify(`Cleanup complete for ${taskId}`, "info");
-        notifiedStatuses.delete(taskId);
       } else {
         ctx.ui.notify(`Cleanup failed: ${result.stderr || result.stdout}`, "error");
       }
@@ -396,15 +392,15 @@ export default function (pi: ExtensionAPI) {
     ],
     parameters: Type.Object({}),
     renderShell: "self",
-    renderCall: (_args, theme, context) => {
+    renderCall: (_args: any, theme: any, context: any) => {
       const state = context.state as RenderState;
       state.rows = [new Text(theme.fg("toolTitle", theme.bold("rm_list_workers")), 0, 0)];
       return refreshWorkersShell(state, theme, false, false);
     },
-    renderResult: (result, _options, theme, context) => {
+    renderResult: (result: any, _options: any, theme: any, context: any) => {
       const output = result.content
-        .filter((item) => item.type === "text")
-        .map((item) => item.text)
+        .filter((item: any) => item.type === "text")
+        .map((item: any) => item.text)
         .join("\n");
       const state = context.state as RenderState;
       state.rows = [new Text(theme.fg("toolOutput", output), 0, 0)];
@@ -431,7 +427,8 @@ export default function (pi: ExtensionAPI) {
     name: "rm_check_worker",
     label: "Check worker",
     description: "Check the status and last message of a specific worker agent.",
-    promptSnippet: "Check a worker agent's current status, last message, and any details (blocking question, done report).",
+    promptSnippet:
+      "Check a worker agent's current status, last message, and any details (blocking question, done report).",
     promptGuidelines: [
       "Use this when a worker reports blocked or completed to see their question or results.",
       "The response includes the status, last message, blocking question, and done report (if completed).",
@@ -439,9 +436,8 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({
       taskId: Type.String({ description: "Task identifier to check" }),
     }),
-    execute: async (_toolCallId, params) => {
+    execute: async (_toolCallId: string, params: any) => {
       const { taskId } = params;
-      console.error(`[RM-DEBUG] rm_check_worker params: ${JSON.stringify(params)}`);
       const status = readStatus(taskId);
       if (status === "unknown") {
         return {
@@ -451,13 +447,15 @@ export default function (pi: ExtensionAPI) {
         };
       }
       const msg = readStatusMessage(taskId);
+      const rev = readStatusField(taskId, "rev") ?? "?";
       const lastMsg = readLastMessage(taskId);
       const question = readBlockingQuestion(taskId);
       const report = readDoneReport(taskId);
+      const pending = pendingForTask(taskId);
 
       const parts: string[] = [
         `Task: ${taskId}`,
-        `Status: ${status}`,
+        `Status: ${status} (rev ${rev})`,
         `Message: ${msg}`,
       ];
       if (lastMsg.length > 0 && lastMsg !== "(no message)") {
@@ -469,17 +467,21 @@ export default function (pi: ExtensionAPI) {
       if (report.length > 0 && report !== "(no report)") {
         parts.push(`Done report:\n${report}`);
       }
+      parts.push(`Manager notifications pending: ${pending.length}`);
+      parts.push(`Last message to worker: ${outboundSummary(taskId)}`);
 
       if (status === "blocked" && question) {
         parts.push("\nThis worker is blocked and waiting for your answer. Use rm_answer_worker to respond.");
       }
       if (status === "completed") {
-        parts.push("\nThis worker has completed its task. The user should review the results and push/merge manually.");
+        parts.push(
+          "\nThis worker has completed its task. The user should review the results and push/merge manually.",
+        );
       }
 
       return {
         content: [{ type: "text", text: parts.join("\n") }],
-        details: { taskId, status, message: msg, blocked: !!question },
+        details: { taskId, status, message: msg, blocked: !!question, pendingNotifications: pending.length },
       };
     },
   });
@@ -488,38 +490,51 @@ export default function (pi: ExtensionAPI) {
     name: "rm_answer_worker",
     label: "Answer worker",
     description: "Answer a blocked worker's question so it can continue implementing.",
-    promptSnippet: "Provide an answer to a blocked worker agent to unblock it.",
+    promptSnippet: "Provide an answer to a worker agent to unblock it.",
     promptGuidelines: [
       "First use rm_check_worker to see the worker's blocking question.",
       "Provide a clear, actionable answer. The worker will read the answer file and continue.",
+      "The answer is also delivered to the worker's pane so an idle worker is woken up; the tool reports the delivery result.",
     ],
     parameters: Type.Object({
       taskId: Type.String({ description: "Task identifier of the blocked worker" }),
       answer: Type.String({ description: "Your answer to the worker's question" }),
     }),
-    execute: async (_toolCallId, params) => {
+    execute: async (_toolCallId: string, params: any) => {
       const { taskId, answer } = params;
-      console.error(`[RM-DEBUG] rm_answer_worker params: ${JSON.stringify(params)}`);
       const status = readStatus(taskId);
       if (status !== "blocked") {
         return {
-          content: [{ type: "text", text: `Worker "${taskId}" is not blocked (status: ${status}). No answer needed.` }],
+          content: [
+            {
+              type: "text",
+              text: `Worker "${taskId}" is not blocked (status: ${status}). No answer needed.`,
+            },
+          ],
           details: { taskId, status },
           isError: true,
         };
       }
-      // Write the answer to the blocking-answer file
-      const answerFile = join(workersDir, `${taskId}.blocking-answer`);
-      writeFileSync(answerFile, `${answer}\n`, "utf8");
-      // Also append to status indicating answer was provided
-      const statusFile = join(workersDir, `${taskId}.status`);
-      if (existsSync(statusFile)) {
-        const content = readFileSync(statusFile, "utf8");
-        writeFileSync(statusFile, `${content}event=answer_provided\nts=${Math.floor(Date.now() / 1000)}\n`, "utf8");
-      }
+      // 1) Durable answer file (the worker reads it via rm_read_blocking_answer)
+      atomicWriteFile(join(workersDir, `${taskId}.blocking-answer`), `${answer}\n`);
+      // 2) Wake the worker's pane. Without this an idle worker never learns
+      //    that an answer exists (the old code dropped these sends silently).
+      const wake = runBin("rm-send.sh", [
+        taskId,
+        "The manager has answered your blocking question. Call rm_read_blocking_answer now and continue the task.",
+      ]);
+      const delivery = wake.ok
+        ? `Message sent to the worker pane: ${wake.stdout || "ok"}`
+        : `WARNING: answer file written, but the pane message failed: ${wake.stderr || wake.stdout}`;
       return {
-        content: [{ type: "text", text: `Answer sent to worker "${taskId}". The worker will read it and continue.` }],
-        details: { taskId, answerSent: true },
+        content: [
+          {
+            type: "text",
+            text: `Answer sent to worker "${taskId}".\n${delivery}\nThe worker will read it and continue.`,
+          },
+        ],
+        details: { taskId, answerSent: true, wakeOk: wake.ok, wakeOutput: wake.stdout, wakeError: wake.stderr },
+        isError: !wake.ok,
       };
     },
   });
@@ -536,9 +551,8 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({
       taskId: Type.String({ description: "Task identifier to clean up" }),
     }),
-    execute: async (_toolCallId, params) => {
+    execute: async (_toolCallId: string, params: any) => {
       const { taskId } = params;
-      console.error(`[RM-DEBUG] rm_cleanup_task params: ${JSON.stringify(params)}`);
       const herdrMeta = join(rmStateDir, "herdr", `${taskId}.meta`);
       let projectDir = "";
       if (existsSync(herdrMeta)) {
@@ -554,7 +568,6 @@ export default function (pi: ExtensionAPI) {
 
       const result = runBin("rm-cleanup.sh", args);
       if (result.ok) {
-        notifiedStatuses.delete(taskId);
         return {
           content: [{ type: "text", text: `Cleanup complete for task "${taskId}".` }],
           details: { taskId, cleaned: true },
@@ -571,77 +584,95 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool?.({
     name: "rm_wait_for_worker",
     label: "Wait for worker (async)",
-    description: "Register a non-blocking watch for a worker to reach a specific status (e.g. 'completed', 'blocked'). Returns immediately. The extension's async poll loop will notify you via a followUp message when the status is reached or the watch times out.",
-    promptSnippet: "Register an async watch for when a worker reaches a target status. Non-blocking - returns immediately.",
+    description:
+      "Register a non-blocking watch for a worker to reach a specific status (e.g. 'completed', 'blocked'). Returns immediately. The watch is persisted on disk and re-armed, so registering while the worker is already at that status does not lose the next transition.",
+    promptSnippet:
+      "Register an async watch for when a worker reaches a target status. Non-blocking - returns immediately.",
     promptGuidelines: [
       "This is NON-BLOCKING. It returns immediately and the extension notifies you asynchronously when the status is reached.",
       "Default timeout is 300 seconds. Set a custom timeout if the task is expected to take longer.",
       "Do NOT sit and wait - just register the watch and continue with other work. You will be notified when the status arrives.",
+      "If the worker is already at the target status, you still get a notification for that status (once) and the watch stays armed for the next transition.",
     ],
     parameters: Type.Object({
       taskId: Type.String({ description: "Task identifier" }),
-      targetStatus: Type.String({ description: "Status to wait for (e.g. 'completed', 'blocked', 'failed')" }),
+      targetStatus: Type.String({
+        description: "Status to wait for (e.g. 'completed', 'blocked', 'failed')",
+      }),
       timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (default 300)" })),
+      rearm: Type.Optional(
+        Type.Boolean({
+          description:
+            "Keep the watch armed after it fires so later transitions to the target are also notified (default false)",
+        }),
+      ),
     }),
-    execute: async (_toolCallId, params) => {
-      const { taskId, targetStatus, timeout } = params;
+    execute: async (_toolCallId: string, params: any) => {
+      const { taskId, targetStatus, timeout, rearm } = params;
 
-      console.error(`[RM-DEBUG] rm_wait_for_worker params: ${JSON.stringify(params)}`);
-
-      // Validate taskId — reject literal "undefined" or empty string
       if (!taskId || typeof taskId !== "string" || taskId === "undefined" || taskId === "null") {
         return {
-          content: [{ type: "text", text: `Invalid taskId: ${JSON.stringify(taskId)}. You passed a ${typeof taskId} instead of a string. Make sure you are INVOKING the tool with a proper parameter like taskId="fix-auth", not writing it as text.\n\nDEBUG: Full params received: ${JSON.stringify(params)}` }],
+          content: [
+            {
+              type: "text",
+              text: `Invalid taskId: ${JSON.stringify(taskId)}. You passed a ${typeof taskId} instead of a string. Make sure you are INVOKING the tool with a proper parameter like taskId="fix-auth", not writing it as text.`,
+            },
+          ],
           details: { error: "invalid taskId", receivedParams: params },
           isError: true,
         };
       }
 
       const maxWait = timeout ?? 300;
+      const args = ["watch", taskId, targetStatus, String(maxWait)];
+      if (rearm) args.push("--rearm");
+      // Registration is durable (state/notify/watches/<task>.json) and always
+      // happens, even when the worker is already at the target status. The old
+      // implementation returned early with a stale "already at status" string
+      // and never watched the next transition.
+      const watch = runBin("rm-notify.sh", args);
+      if (!watch.ok) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Could not register watch for "${taskId}": ${watch.stderr || watch.stdout}`,
+            },
+          ],
+          details: { taskId, targetStatus, error: watch.stderr || watch.stdout },
+          isError: true,
+        };
+      }
+
       const status = readStatus(taskId);
-
-      // Worker doesn't exist yet (spawn bash script may still be running).
-      // Register the watch anyway — the poll loop will pick it up when
-      // the status file appears (next poll is within 2s).
-      if (status === "unknown") {
-        statusWatches.set(taskId, {
-          targetStatus,
-          startedAt: Date.now(),
-          timeoutMs: maxWait * 1000,
-          fired: false,
-        });
-        return {
-          content: [{ type: "text", text: `Async watch registered for worker "${taskId}" to reach "${targetStatus}". Worker not yet visible (spawn may still be starting) — the extension will pick it up and notify you when the status arrives (timeout: ${maxWait}s).` }],
-          details: { taskId, targetStatus, watching: true, timeout: maxWait, pendingSpawn: true },
-        };
-      }
-
-      if (status === targetStatus) {
-        const msg = readStatusMessage(taskId);
-        return {
-          content: [{ type: "text", text: `Worker "${taskId}" is already at status "${targetStatus}".\nMessage: ${msg}` }],
-          details: { taskId, status, arrived: true },
-        };
-      }
-
-      if (statusWatches.has(taskId)) {
-        const existing = statusWatches.get(taskId)!;
-        return {
-          content: [{ type: "text", text: `A watch for worker "${taskId}" is already registered (target: ${existing.targetStatus}). You will be notified when it arrives.` }],
-          details: { taskId, watchAlreadyRegistered: true, targetStatus: existing.targetStatus },
-        };
-      }
-
-      statusWatches.set(taskId, {
-        targetStatus,
-        startedAt: Date.now(),
-        timeoutMs: maxWait * 1000,
-        fired: false,
-      });
+      const msg = readStatusMessage(taskId);
+      const already = status === targetStatus;
+      const pending = pendingForTask(taskId).length;
+      const hint = already
+        ? `Worker "${taskId}" is currently at status "${targetStatus}" (message: ${msg}). You will be notified once about this state if it was not already delivered, and the watch stays armed for the next transition${rearm ? "" : " (non-rearm watch fires on this state)"}.`
+        : status === "unknown"
+          ? `Worker "${taskId}" is not visible yet (spawn may still be starting). The watch will pick up the status file within ~2s.`
+          : `Worker "${taskId}" is currently "${status}". You will be notified when it reaches "${targetStatus}".`;
 
       return {
-        content: [{ type: "text", text: `Async watch registered for worker "${taskId}" to reach "${targetStatus}". You will be notified when it arrives (timeout: ${maxWait}s). Continue with other work.` }],
-        details: { taskId, targetStatus, watching: true, timeout: maxWait },
+        content: [
+          {
+            type: "text",
+            text: `Async watch registered (timeout: ${maxWait}s, rearm: ${!!rearm}). ${hint}${
+              pending > 0 ? ` Pending manager notifications for this task: ${pending}.` : ""
+            }\nContinue with other work.`,
+          },
+        ],
+        details: {
+          taskId,
+          targetStatus,
+          watching: true,
+          timeout: maxWait,
+          rearm: !!rearm,
+          currentStatus: status,
+          alreadyAtTarget: already,
+          pendingNotifications: pending,
+        },
       };
     },
   });
@@ -649,8 +680,10 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool?.({
     name: "rm_merge_task",
     label: "Merge task branch",
-    description: "Merge a completed task's branch into the default branch (local git merge) with a descriptive merge commit message. Only call after the user explicitly confirms they want to merge.",
-    promptSnippet: "Merge the task branch into the default branch with a descriptive merge message, once the user confirms.",
+    description:
+      "Merge a completed task's branch into the default branch (local git merge) with a descriptive merge commit message. Only call after the user explicitly confirms they want to merge.",
+    promptSnippet:
+      "Merge the task branch into the default branch with a descriptive merge message, once the user confirms.",
     promptGuidelines: [
       "ALWAYS ask the user for explicit confirmation before calling this.",
       "Generate a descriptive merge message from the original request, task summary, and implementation report. The subject must state the actual change; never use only the task ID, branch name, or a generic message such as 'Merge task'.",
@@ -664,7 +697,7 @@ export default function (pi: ExtensionAPI) {
         minLength: 1,
       }),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId: string, params: any) {
       const { taskId, mergeMessage } = params;
       const herdrMeta = join(rmStateDir, "herdr", `${taskId}.meta`);
       let projectDir = "";
@@ -678,14 +711,15 @@ export default function (pi: ExtensionAPI) {
       }
       const result = runBin("rm-merge.sh", [taskId, projectDir, mergeMessage]);
       if (result.ok) {
-        notifiedStatuses.delete(taskId);
         return {
           content: [{ type: "text", text: `Merge complete for task "${taskId}".\n\n${result.stdout}` }],
           details: { taskId, merged: true, output: result.stdout },
         };
       }
       return {
-        content: [{ type: "text", text: `Merge failed for task "${taskId}": ${result.stderr || result.stdout}` }],
+        content: [
+          { type: "text", text: `Merge failed for task "${taskId}": ${result.stderr || result.stdout}` },
+        ],
         details: { taskId, error: result.stderr || result.stdout },
         isError: true,
       };
@@ -697,7 +731,12 @@ export default function (pi: ExtensionAPI) {
   startPolling();
 }
 
-function refreshWorkersShell(state: RenderState, theme: any, isError: boolean, isPartial: boolean): Box {
+function refreshWorkersShell(
+  state: RenderState,
+  theme: any,
+  isError: boolean,
+  isPartial: boolean,
+): Box {
   const background = isPartial
     ? (text: string) => theme.bg("toolPendingBg", text)
     : isError

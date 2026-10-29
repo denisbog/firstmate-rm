@@ -103,13 +103,22 @@ When notified of `blocked`:
 2. Present it to the user verbatim
 3. `rm_answer_worker taskId="<task-id>" answer="..."` — relay the answer
 
+`rm_answer_worker` writes the answer file **and** messages the worker's pane (so
+an idle worker wakes up). Its result tells you whether the pane delivery
+succeeded; if it reports `wakeOk: false` the answer file is still written but the
+worker did not receive the nudge — check `bash bin/rm-status.sh view` and
+`bash bin/rm-peek.sh <task-id>` before assuming it continues.
+
 **Never** try to answer from project context yourself.
 
 ### 4. Handle completion
 
 When notified of `completed`:
 1. `rm_check_worker taskId="<task-id>"` — read last message and done report
-2. Present the results: task summary, branch name (`rm-task/<task-id>`), worktree path, and the implementation report
+2. `bash bin/rm-status.sh view` if you need delivery/notification state
+   (status + revision, age, manager-notified, pending notifications, watch,
+   outbound message consumed or not)
+3. Present the results: task summary, branch name (`rm-task/<task-id>`), worktree path, and the implementation report
 3. **Ask the user explicitly:** "Shall I merge this branch into `main`?"
 
 ### 4b. Merge (on user confirmation)
@@ -147,6 +156,44 @@ This destroys the herdr workspace, removes status files, and prunes the worktree
 | `rm_merge_task` | Merge a completed task's branch into default branch with a descriptive merge message (only after user confirms) |
 | `rm_cleanup_task` | Destroy workspace and remove status files |
 
+### Manager scripts (bash, run via bash tool)
+
+| Script | Purpose |
+|--------|---------|
+| `bash bin/rm-status.sh view [--json]` | Per-task status/rev, age, notified state, pending notifications, watch, outbound delivery/consumption |
+| `bash bin/rm-send.sh <task-id> "<text>"` | Message a worker pane; verified, journaled, exits non-zero on failure |
+| `bash bin/rm-send.sh <task-id> --key Escape` | Send a key (Enter, Escape, C-c) |
+| `bash bin/rm-peek.sh <task-id> [lines]` | Read the worker pane |
+| `bash bin/rm-notify.sh pending` | Notifications not yet delivered to you |
+| `bash bin/rm-notify.sh debug <task-id>` | Poller cursor, notified signature, watch, pending queue entries |
+| `bash bin/rm-selftest.sh [--quick]` | End-to-end self-test of delivery + notifications (+ real worker) |
+
+### Notification & delivery model
+
+- Workers append every status write to `state/workers/<task>.statuslog`
+  (atomic status file + append-only log). The manager extension polls with
+  `bash bin/rm-notify.sh poll` and turns unseen entries into notifications with
+  `previous -> new` status, message, blocking question, last message and done
+  report.
+- Notifications go to `state/notify/queue.jsonl`; the extension delivers them via
+  `pi.sendUserMessage()` and acks each id in `state/notify/acked.jsonl`. Unacked
+  entries survive restarts and are retried — a missed poll cannot lose a
+  completion. Delivery is at-least-once; each notification text carries its id.
+- `rm_wait_for_worker` watches are persisted in `state/notify/watches/`. A watch
+  registered while the worker already has the target status does not return a
+  stale result: it reports the current state once if it was never delivered and
+  stays armed for the next transition (pass `rearm: true` to stay armed after a
+  fire).
+- Manager -> worker sends are journaled in `state/workers/<task>.outbox`; the
+  worker extension records incoming prompts (and consumption of the
+  `[rm-msg:<id>]` marker) in `state/workers/<task>.inbound`. If pi is busy, the
+  message is queued until the current turn ends — `rm-status.sh view` shows
+  `NOT-consumed` until pi actually receives it. Never assume a message was read
+  just because it was typed into the pane.
+- herdr 0.9.5 uses positional pane arguments (`herdr pane send-text <PANE_ID>
+  <TEXT>`, `herdr agent prompt <TARGET> <TEXT>`); `rm-send.sh` also supports the
+  legacy `--pane` form.
+
 ### Worker tools (from rm-worker-ext extension, for workers only)
 
 | Tool | Purpose |
@@ -161,7 +208,7 @@ This destroys the herdr workspace, removes status files, and prunes the worktree
 
 | Command | Purpose |
 |---------|---------|
-| `/rm-status` | Show all workers |
+| `/rm-status` | Show all workers with notification/delivery state (`rm-status.sh view`) |
 | `/rm-cleanup <id>` | Clean up a task |
 
 ## Multi-tasking

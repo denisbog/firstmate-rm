@@ -114,7 +114,8 @@ printf '%s\n' "$MERGE_OUTPUT"
 
 # Destroy the worktree now that its branch is merged
 rm_log "merge successful — cleaning up worktree..."
-"$SCRIPT_DIR/rm-herdr-workspace.sh" destroy "$TASK_ID" 2>/dev/null || true
+destroy_out=$("$SCRIPT_DIR/rm-herdr-workspace.sh" destroy "$TASK_ID" 2>&1) \
+  || rm_log "warning: could not destroy herdr workspace for '$TASK_ID': $destroy_out"
 
 rm_log "merge complete: '$WORKTREE_BRANCH' merged into '$DEFAULT_BRANCH'"
 printf 'merged %s into %s\n' "$WORKTREE_BRANCH" "$DEFAULT_BRANCH"
