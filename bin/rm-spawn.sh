@@ -249,8 +249,8 @@ rm_log "launch script written to $LAUNCH_SCRIPT"
 LAUNCH_CMD="bash '$LAUNCH_SCRIPT'"
 rm_log "executing launch command in pane $PANE_ID..."
 
-if ! rm_herdr_cli pane run "$PANE_ID" "$LAUNCH_CMD" 2>/dev/null; then
-  rm_log_error "failed to execute launch command in pane"
+if ! rm_herdr_pane_run "$PANE_ID" "$LAUNCH_CMD" >/dev/null; then
+  rm_log_error "failed to execute launch command in pane $PANE_ID (task '$TASK_ID')"
   exit 1
 fi
 

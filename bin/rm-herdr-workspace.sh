@@ -19,13 +19,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ensure_session() {
   local session
   session=$(rm_herdr_session)
-  if ! rm_herdr_cli session list --json 2>/dev/null \
+  local list_out
+  if ! list_out=$(rm_herdr_call session list --json); then
+    rm_log_error "could not query herdr sessions; check that the herdr server is running"
+    return 1
+  fi
+  if ! printf '%s' "$list_out" \
     | jq -e --arg s "$session" '.sessions[]? | select(.name == $s and .running == true)' >/dev/null 2>&1; then
     rm_log "starting herdr session '$session'..."
-    rm_herdr_cli session start 2>/dev/null || {
+    if ! rm_herdr_call session start >/dev/null; then
       rm_log_error "failed to start herdr session '$session'"
       return 1
-    }
+    fi
     rm_log "herdr session '$session' started"
   fi
 }
@@ -55,13 +60,13 @@ create_workspace() {
   if [ "$has_commits" -eq 1 ]; then
     # Use herdr worktree create for full isolation
     local create_out
-    create_out=$(rm_herdr_cli worktree create \
+    create_out=$(rm_herdr_call worktree create \
       --cwd "$project" \
       --branch "$worktree_branch" \
       --base "$default_branch" \
       --label "$workspace_label" \
       --json 2>&1) || {
-      rm_log_error "herdr worktree create failed: $create_out"
+      rm_log_error "herdr worktree create failed for task '$task': $create_out"
       return 1
     }
 
@@ -101,12 +106,12 @@ create_workspace() {
     tab_label=$(rm_herdr_tab_label "$task")
 
     local create_out
-    create_out=$(rm_herdr_cli workspace create --label "$workspace_label" 2>&1) || {
-      rm_log "workspace may already exist; attempting reuse..."
+    create_out=$(rm_herdr_call workspace create --label "$workspace_label" 2>&1) || {
+      rm_log "workspace '$workspace_label' may already exist; attempting reuse (herdr said: $create_out)"
     }
 
     local list_out
-    list_out=$(rm_herdr_cli workspace list 2>/dev/null) || {
+    list_out=$(rm_herdr_call workspace list) || {
       rm_log_error "could not list workspaces"
       return 1
     }
@@ -119,7 +124,7 @@ create_workspace() {
     }
 
     local tab_out
-    tab_out=$(rm_herdr_cli tab create --workspace "$workspace_id" --label "$tab_label" 2>/dev/null) || {
+    tab_out=$(rm_herdr_call tab create --workspace "$workspace_id" --label "$tab_label") || {
       rm_log_error "could not create tab '$tab_label'"
       return 1
     }
@@ -132,7 +137,8 @@ create_workspace() {
       return 1
     }
 
-    rm_herdr_cli tab focus "$tab_id" >/dev/null 2>&1 || true
+    rm_herdr_call tab focus "$tab_id" >/dev/null 2>&1 \
+      || rm_log "warning: could not focus tab '$tab_id' (task '$task') — continuing"
 
     # Write meta with original project path (shared checkout for empty repos)
     rm_write_herdr_meta "$task" "$session" "$workspace_id" "$tab_id" "$pane_id" "$project"
@@ -155,24 +161,30 @@ destroy_workspace() {
 
   if [ -n "$workspace_id" ]; then
     rm_log "removing herdr worktree via workspace $workspace_id..."
-    if ! rm_herdr_cli worktree remove --workspace "$workspace_id" 2>/dev/null; then
-      rm_log "retrying with --force..."
-      rm_herdr_cli worktree remove --workspace "$workspace_id" --force 2>/dev/null || {
-        rm_log "falling back to manual workspace close..."
-        rm_herdr_cli workspace close "$workspace_id" 2>/dev/null || true
-      }
+    local remove_out
+    if ! remove_out=$(rm_herdr_call worktree remove --workspace "$workspace_id" 2>&1); then
+      rm_log "worktree remove failed ($remove_out); retrying with --force..."
+      if ! remove_out=$(rm_herdr_call worktree remove --workspace "$workspace_id" --force 2>&1); then
+        rm_log "forced worktree remove failed ($remove_out); falling back to workspace close..."
+        rm_herdr_call workspace close "$workspace_id" >/dev/null 2>&1 \
+          || rm_log "warning: could not close workspace '$workspace_id' for task '$task'"
+      fi
     fi
   else
     # No workspace_id in meta — try to find by label and remove as worktree
     local workspace_label
     workspace_label=$(rm_herdr_workspace_label "$task")
     local list_out
-    list_out=$(rm_herdr_cli workspace list 2>/dev/null || true)
-    workspace_id=$(printf '%s' "$list_out" | jq -er --arg label "$workspace_label" '
-      [.result.workspaces[]? | select(.label == $label)] | first | .workspace_id // empty
-    ' 2>/dev/null || true)
+    if list_out=$(rm_herdr_call workspace list); then
+      workspace_id=$(printf '%s' "$list_out" | jq -er --arg label "$workspace_label" '
+        [.result.workspaces[]? | select(.label == $label)] | first | .workspace_id // empty
+      ' 2>/dev/null || true)
+    else
+      rm_log "warning: cannot list workspaces; skipping label lookup for '$workspace_label'"
+    fi
     if [ -n "$workspace_id" ]; then
-      rm_herdr_cli worktree remove --workspace "$workspace_id" --force 2>/dev/null || true
+      rm_herdr_call worktree remove --workspace "$workspace_id" --force >/dev/null 2>&1 \
+        || rm_log "warning: could not remove worktree for workspace '$workspace_id'"
     fi
   fi
 
@@ -209,9 +221,14 @@ get_target() {
 
 # List all rm-* workspaces in herdr
 list_tasks() {
-  rm_herdr_cli workspace list 2>/dev/null | jq -r '
+  local list_out
+  list_out=$(rm_herdr_call workspace list) || {
+    rm_log_error "could not list herdr workspaces"
+    return 1
+  }
+  printf '%s' "$list_out" | jq -r '
     .result.workspaces[]? | select(.label // "" | startswith("rm-")) | .label
-  ' 2>/dev/null | sed 's/^rm-//'
+  ' | sed 's/^rm-//'
 }
 
 # Main dispatch

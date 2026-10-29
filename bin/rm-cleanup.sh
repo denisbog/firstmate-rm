@@ -34,8 +34,8 @@ rm_log "cleaning up task '$TASK_ID'..."
 
 # 1. Destroy herdr workspace (removes git worktree + closes workspace)
 rm_log "destroying herdr workspace..."
-"$SCRIPT_DIR/rm-herdr-workspace.sh" destroy "$TASK_ID" 2>/dev/null || {
-  rm_log "warning: could not destroy herdr workspace (may have been already cleaned up)"
+destroy_out=$("$SCRIPT_DIR/rm-herdr-workspace.sh" destroy "$TASK_ID" 2>&1) || {
+  rm_log "warning: could not destroy herdr workspace (may have been already cleaned up): $destroy_out"
 }
 
 # 2. Remove status files

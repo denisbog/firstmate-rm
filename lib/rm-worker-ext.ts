@@ -14,7 +14,15 @@
 //
 // Additionally fires a herdr notification as immediate UI feedback.
 
-import { existsSync, readFileSync, writeFileSync, appendFileSync, mkdirSync } from "node:fs";
+import {
+  existsSync,
+  readFileSync,
+  writeFileSync,
+  appendFileSync,
+  mkdirSync,
+  renameSync,
+  unlinkSync,
+} from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execSync } from "node:child_process";
@@ -41,15 +49,51 @@ const blockingQuestionFile = () => join(workersDir, `${rmTaskId}.blocking-questi
 const blockingAnswerFile = () => join(workersDir, `${rmTaskId}.blocking-answer`);
 const doneReportFile = () => join(workersDir, `${rmTaskId}.done-report`);
 const sessionInfoFile = () => join(workersDir, `${rmTaskId}.session`);
+const statusLogFile = () => join(workersDir, `${rmTaskId}.statuslog`);
+const outboxFile = () => join(workersDir, `${rmTaskId}.outbox`);
+const inboundFile = () => join(workersDir, `${rmTaskId}.inbound`);
 
+// Current status revision. Written into the status file and the append-only
+// status log so the manager's poller can tell two writes apart even when they
+// land in the same second.
+function currentRev(): number {
+  try {
+    const content = readFileSync(statusFile(), "utf8");
+    const match = content.match(/^rev=(\d+)$/m);
+    return match ? Number.parseInt(match[1], 10) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+// Atomic status write (tmp file + rename) plus one line in the status log.
+// The log is the durable notification queue: no transition is lost if the
+// manager polls late or misses a poll entirely.
 function writeStatus(status: string, message: string) {
-  const content = [
-    `status=${status}`,
-    `message=${message}`,
-    `ts=${Math.floor(Date.now() / 1000)}`,
-    `worker_id=worker-${rmTaskId}`,
-  ].join("\n") + "\n";
-  writeFileSync(statusFile(), content, "utf8");
+  const ts = Math.floor(Date.now() / 1000);
+  const rev = currentRev() + 1;
+  const content =
+    [
+      `status=${status}`,
+      `message=${message}`,
+      `ts=${ts}`,
+      `rev=${rev}`,
+      `worker_id=worker-${rmTaskId}`,
+    ].join("\n") + "\n";
+  const file = statusFile();
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmp, content, "utf8");
+  renameSync(tmp, file);
+  try {
+    appendFileSync(
+      statusLogFile(),
+      `${JSON.stringify({ task_id: rmTaskId, status, message, ts, rev })}\n`,
+      "utf8",
+    );
+  } catch {
+    // The status file itself is still authoritative; the poller falls back to
+    // comparing the full status file content when no log entry exists.
+  }
 }
 
 function appendStatus(...lines: string[]) {
@@ -83,8 +127,10 @@ function sendHerdrNotification(title: string, body: string, sound?: string) {
       `herdr notification show ${JSON.stringify(title)} --body ${JSON.stringify(body)}${soundFlag}`,
       { encoding: "utf8", stdio: "ignore", timeout: 3000 },
     );
-  } catch {
-    // Notification is best-effort — never block the worker for this
+  } catch (e: any) {
+    // Best-effort UI cue only: the filesystem status/statuslog is the durable
+    // channel. Say so out loud instead of failing silently.
+    console.error(`[rm] note: herdr notification failed: ${e?.message ?? e}`);
   }
 }
 
@@ -130,6 +176,47 @@ export default function (pi: ExtensionAPI) {
     // Persist session info on shutdown so the main agent can find it
     persistSessionInfo();
   });
+
+  // Record every inbound user message (including messages the manager types
+  // into this pane). rm-send.sh appends "[rm-msg:<id>]" to each message; we
+  // strip it before the model sees it and journal "consumed" in the outbox so
+  // the manager can distinguish "typed into the pane" from "pi received it"
+  // (pi queues input typed while it is busy until the current turn ends).
+  const RM_MSG_MARKER = /\[rm-msg:([A-Za-z0-9._-]+)\]/;
+  pi.on?.("input", ((event: any) => {
+    try {
+      const text = String(event?.text ?? "");
+      if (!text) return undefined;
+      const match = text.match(RM_MSG_MARKER);
+      const id = match ? match[1] : null;
+      const ts = Date.now();
+      appendFileSync(
+        inboundFile(),
+        `${JSON.stringify({
+          task_id: rmTaskId,
+          id,
+          ts,
+          source: event?.source ?? "unknown",
+          streaming: event?.streamingBehavior ?? null,
+          chars: text.length,
+          preview: text.slice(0, 160),
+        })}\n`,
+        "utf8",
+      );
+      if (id) {
+        appendFileSync(
+          outboxFile(),
+          `${JSON.stringify({ id, task_id: rmTaskId, ts, event: "consumed" })}\n`,
+          "utf8",
+        );
+        const cleaned = text.replace(RM_MSG_MARKER, "").replace(/\n{3,}/g, "\n\n").trimEnd();
+        return { action: "transform", text: cleaned };
+      }
+    } catch (e: any) {
+      console.error(`[rm] note: could not record inbound message: ${e?.message ?? e}`);
+    }
+    return undefined;
+  }) as any);
 
   // --- Tools ---
 
@@ -198,10 +285,10 @@ export default function (pi: ExtensionAPI) {
     async execute() {
       const answer = readFileStr(blockingAnswerFile());
       if (answer) {
-        // Remove the answer file so it's consumed once
-        try { writeFileSync(blockingAnswerFile(), "", "utf8"); } catch {}
-        // Clear the blocking question too
-        try { writeFileSync(blockingQuestionFile(), "", "utf8"); } catch {}
+        // Consume the answer once (unlink so an empty file cannot be mistaken
+        // for a real, empty answer).
+        try { unlinkSync(blockingAnswerFile()); } catch {}
+        try { unlinkSync(blockingQuestionFile()); } catch {}
         // Update status
         appendStatus("event=answer_received");
         writeFileStr(lastMsgFile(), `Received answer from main agent: ${answer}`);
