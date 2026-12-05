@@ -1,64 +1,56 @@
 #!/usr/bin/env bash
 # rm-notify.sh - Notification queue between workers and the manager.
 #
-# The worker extension (lib/rm-worker-ext.ts) and bin/rm-status.sh append status
-# transitions to state/workers/<task>.statuslog. This script turns those
-# transitions (and pending rm_wait_for_worker watches) into durable notification
-# entries in state/notify/queue.jsonl. The manager extension
-# (.pi/extensions/rm-watch.ts) polls with `rm-notify.sh poll`, delivers the
-# pending entries through pi.sendUserMessage(), and writes an ack per entry to
-# state/notify/acked.jsonl. Unacked entries survive restarts and are retried, so
-# a missed poll cannot lose a completion.
+# Two sources of truth, with disjoint jobs (see AGENTS.md):
+#   * LIVENESS = herdr (`herdr agent get|list`). Whether the agent is running,
+#     finished its turn or is waiting comes from herdr's agent state for the
+#     worker's pane (idle|working|blocked|done|unknown) and its
+#     revision/state_change_seq/completion_seq.
+#   * SEMANTICS = our status record (state/workers/<task>.status, written by the
+#     worker tools) and its append-only log. It carries only what herdr cannot
+#     know: blocked (+question), completed (+done report), failed.
 #
-# Safety net: poll also tracks a signature over the worker artefacts that matter
-# (state/workers/<task>.blocking-question, .done-report, .lastmsg). A change
-# that no status write covers becomes an `unreported-question` /
-# `unreported-report` / `unreported-message` notification, so a worker that
-# writes a file and never reports status cannot leave the manager uninformed.
-# Artefact signatures are seeded on a task's first poll (old files never fire),
-# persisted with the status cursor, and deduplicated per signature.
+# This script turns those two into durable notifications (state/notify/queue.jsonl)
+# that the manager extension (.pi/extensions/rm-watch.ts) delivers with
+# pi.sendUserMessage() and acks per entry (state/notify/acked.jsonl). Unacked
+# entries survive restarts and are retried, so a missed poll cannot lose a
+# completion.
 #
-# Two benign artefact writes are never reported: the spawn boilerplate last
-# message ("Worker agent started and ready.") written by the worker extension on
-# session_start, and the answer echo ("Received answer from main agent: ...")
-# written by rm_read_blocking_answer. An artefact change that lands within
-# RM_ARTEFACT_GRACE_SECS (default 5) of the status write that covers it is also
-# treated as covered, so a status-then-artefact ordering race in one worker turn
-# cannot fire a false positive.
+# Notification kinds (delivery):
+#   transition   semantic blocked/completed/failed, once per status revision.
+#                spawned/working writes are not notifications: the manager
+#                spawned the worker and herdr shows liveness.
+#   turn-ended   herdr says done/idle while the status still says working: the
+#                worker finished its turn without a status write. Carries the
+#                revision, the age and whatever the worker left behind (last
+#                message, blocking question, done report).
+#   error        named, once per cause: unreadable status record, a terminal
+#                status that contradicts herdr (agent running again), and
+#                degraded liveness (no pane / no herdr / no agent in the pane).
+#   watch        a rm_wait_for_worker target was reached (semantic status or
+#                herdr agent state) — a watch delivery, not a state change.
+#   timeout      a rm_wait_for_worker watch timed out.
 #
-# Progress: a `working -> working` status write whose message differs from the
-# last one delivered becomes a `progress` notification, at most once per
-# RM_PROGRESS_NOTIFY_SECS (default 600) per task. RM_PROGRESS_NOTIFY_SECS=0
-# disables it.
-#
-# Long turn: while a task is `working` and its newest status-log entry is older
-# than RM_LONG_TURN_SECS (default 1200, 0 disables), one `long-turn` watchdog
-# notification is queued per idle period; a newer entry re-arms it.
-#
-# Duplicates: the whole poll body runs under flock (one poller at a time), and a
-# `blocked -> blocked` re-report whose .blocking-question content is unchanged
-# since the last delivered blocked notification is silenced (a changed question
-# still notifies).
+# Duplicates: the whole poll body runs under flock (one poller at a time);
+# semantic transitions are deduped on (status, message, ts, rev) and herdr
+# anomalies on (agent_state, revision, state_change_seq), both persisted in
+# state/notify/tasks/<task>.json. A blocked -> blocked re-report with an
+# unchanged .blocking-question is silenced (a changed question still notifies).
+# RM_AGENT_STATE_GRACE_SECS (default 15) ignores a herdr/status disagreement
+# while the status write is younger than the window.
 #
 # Environment knobs:
-#   RM_PROGRESS_NOTIFY_SECS     progress throttle window (default 600, 0 = off)
-#   RM_LONG_TURN_SECS           long-turn watchdog threshold (default 1200, 0 = off)
-#   RM_ARTEFACT_GRACE_SECS      artefact/status ordering grace (default 5, 0 = off)
-#   RM_ARTEFACT_GRACE_ANY_STATUS=1
-#                               count a grace window against ANY status write, not
-#                               only the status that covers the artefact kind
-#                               (off by default: a generic window would swallow a
-#                               genuine protocol error, e.g. a done report written
-#                               seconds after a 'working' write)
+#   RM_HERDR_BIN               herdr binary (default herdr; injectable for tests)
+#   RM_AGENT_STATE_GRACE_SECS  herdr/status disagreement grace (default 15, 0 off)
 #
 # Usage:
-#   rm-notify.sh poll [--quiet]        Detect new transitions/watches, enqueue them
+#   rm-notify.sh poll [--quiet]        Detect new events/watches, enqueue them
 #   rm-notify.sh pending [--json]      List notifications not yet acked
 #   rm-notify.sh ack <id> [--error M]  Record delivery of a notification
 #   rm-notify.sh watch <task> <status> [timeout-seconds] [--rearm]
 #   rm-notify.sh watches               List pending watches
 #   rm-notify.sh clear <task>          Remove notification state for a task
-#   rm-notify.sh debug <task>          Dump poller state for a task (JSON)
+#   rm-notify.sh debug <task>          Dump poller state for a task
 #
 # Exit codes: 0 ok, 1 internal error, 2 usage.
 
@@ -71,21 +63,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 usage() {
   cat <<'USAGE'
 Usage:
-  rm-notify.sh poll [--quiet]        Detect new transitions/watches, enqueue them
+  rm-notify.sh poll [--quiet]        Detect new events/watches, enqueue them
   rm-notify.sh pending [--json]      List notifications not yet acked
   rm-notify.sh ack <id> [--error M]  Record delivery of a notification
   rm-notify.sh watch <task> <status> [timeout-seconds] [--rearm]
   rm-notify.sh watches               List pending watches
   rm-notify.sh clear <task>          Remove notification state for a task
-  rm-notify.sh debug <task>          Dump poller state, artefact signatures, progress/
-                                     long-turn state and the active env knobs
-  rm-notify.sh poll (safety net)     tracks .blocking-question/.done-report/.lastmsg
-                                     signatures and enqueues unreported-* notices
-  rm-notify.sh poll (kinds)          transition | progress | long-turn | unreported-*
-                                     | watch | timeout
-  rm-notify.sh poll (env knobs)      RM_PROGRESS_NOTIFY_SECS=600, RM_LONG_TURN_SECS=1200,
-                                     RM_ARTEFACT_GRACE_SECS=5,
-                                     RM_ARTEFACT_GRACE_ANY_STATUS=0
+  rm-notify.sh debug <task>          Dump poller/agent state for a task
+  rm-notify.sh poll (kinds)          transition | turn-ended | error | watch | timeout
+  rm-notify.sh poll (watch targets)  a semantic status (blocked/completed/failed)
+                                     or a herdr agent state (idle/working/blocked/
+                                     done/unknown)
+  rm-notify.sh poll (env knobs)      RM_HERDR_BIN=herdr,
+                                     RM_AGENT_STATE_GRACE_SECS=15
 USAGE
 }
 
@@ -109,16 +99,6 @@ config_secs() {  # <env-var-name> <default>
   printf '%s' "$val"
 }
 
-# Boolean knob: 1 for 1/true/yes/on, 0 otherwise.
-config_flag() {  # <env-var-name>
-  local val
-  val=${!1:-}
-  case "$val" in
-    1|true|TRUE|yes|YES|on|ON) printf '1' ;;
-    *) printf '0' ;;
-  esac
-}
-
 # HH:MM in local time for an epoch in seconds ("?" when unusable).
 epoch_to_hm() {  # <epoch-seconds>
   local ts=${1:-0}
@@ -136,13 +116,6 @@ format_age() {  # <seconds>
   else printf '%dd%02dh' "$((s / 86400))" "$(((s % 86400) / 3600))"; fi
 }
 
-# Does the covering-status list of an artefact kind include this status?
-status_covers() {  # <covering-list> <status>
-  case " $1 " in
-    *" $2 "*) return 0 ;;
-  esac
-  return 1
-}
 # Signature for one status observation. Includes message + ts + rev so two
 # writes in the same second are distinguishable and an unchanged file is not
 # re-notified after a manager restart.
@@ -158,6 +131,7 @@ read_status_fields() {  # <task-id> -> tab separated status message ts rev
   message=$(rm_status_field "$task" message || true)
   ts=$(rm_status_field "$task" ts || true)
   rev=$(rm_status_field "$task" rev || true)
+  [ -n "$status" ] || return 1
   printf '%s\t%s\t%s\t%s\n' "$status" "$message" "$ts" "$rev"
 }
 
@@ -193,11 +167,11 @@ enqueue() {  # <task> <kind> <prev> <status> <sig> <text>
   printf '%s\n' "$entry"
 }
 
-# Decide whether a transition is worth waking the manager up for.
+# Decide whether a status transition is a semantic notification. Liveness is
+# herdr's job, so spawned/working writes never notify.
 should_notify() {  # <prev> <status>
   case "$2" in
     blocked|completed|failed) return 0 ;;
-    working) [ "$1" = spawned ] || [ "$1" = unknown ] ;;
     *) return 1 ;;
   esac
 }
@@ -220,8 +194,8 @@ build_text() {  # <task> <prev> <status> <message>
       local lf df l="" d=""
       lf=$(rm_task_lastmsg_file "$task"); if [ -s "$lf" ]; then l=$(cat "$lf"); fi
       df=$(rm_task_done_report_file "$task"); if [ -s "$df" ]; then d=$(cat "$df"); fi
-      [ -n "$l" ] && extra=$(printf '%s\n\nLast message:\n%s' "$extra" "$l")
-      [ -n "$d" ] && extra=$(printf '%s\n\nDone report:\n%s' "$extra" "$d")
+      if [ -n "$l" ]; then extra=$(printf '%s\n\nLast message:\n%s' "$extra" "$l"); fi
+      if [ -n "$d" ]; then extra=$(printf '%s\n\nDone report:\n%s' "$extra" "$d"); fi
       ;;
     failed)
       extra=$(printf '\nMessage: %s' "$message")
@@ -240,11 +214,17 @@ question_content_sig() {  # <task>
   sha1sum "$file" 2>/dev/null | cut -c1-16
 }
 
-# Enqueue a transition notification unless it is a duplicate. Updates the
-# caller's st_notified_* / st_progress_ts / st_blocked_qsig locals (dynamic
-# scope), so process_task stays the single owner of the persisted state.
-notify_transition() {  # <task> <prev> <status> <message> <sig> <rev> <entry-ts>
-  local task=$1 prev=$2 status=$3 message=$4 sig=$5 entry_ts=$7
+# First lines of a file, for notification texts ("" when absent/empty).
+file_head() {  # <file> [lines]
+  local file=$1 lines=${2:-5}
+  [ -s "$file" ] || { printf ''; return 0; }
+  head -n "$lines" "$file" 2>/dev/null | sed -e 's/[[:space:]]*$//' || true
+}
+
+# Enqueue a semantic transition unless it is a duplicate. Updates the caller's
+# st_* locals (dynamic scope), so process_task stays the single owner of state.
+notify_transition() {  # <task> <prev> <status> <message> <sig>
+  local task=$1 prev=$2 status=$3 message=$4 sig=$5
   local qsig="" suppress=0
   if [ "$status" = "blocked" ]; then
     qsig=$(question_content_sig "$task")
@@ -267,275 +247,131 @@ notify_transition() {  # <task> <prev> <status> <message> <sig> <rev> <entry-ts>
   if [ "$status" = "blocked" ]; then
     st_blocked_qsig=$qsig
   fi
-  # The manager was just told the worker is working: start the progress throttle
-  # window here, so a spawn does not immediately produce a progress ping.
-  if [ "$status" = "working" ]; then
-    case "$entry_ts" in
-      ''|*[!0-9]*) : ;;
-      *) if [ "$entry_ts" -gt "$st_progress_ts" ]; then st_progress_ts=$entry_ts; fi ;;
-    esac
-  fi
   return 0
 }
 
-# Throttled progress notification for a `working -> working` status write.
-maybe_notify_progress() {  # <task> <message> <sig> <rev> <entry-ts>
-  local task=$1 message=$2 sig=$3 rev=$4 entry_ts=$5
-  local secs hash text
-  secs=$(config_secs RM_PROGRESS_NOTIFY_SECS 600)
-  [ "$secs" -gt 0 ] || return 0
-  [ -n "$message" ] || return 0
-  case "$entry_ts" in ''|*[!0-9]*) entry_ts=0 ;; esac
-  hash=$(printf '%s' "$message" | sha1sum | cut -c1-16)
-  # Never notify twice for the same message content (consecutive repeat or a
-  # message that was already delivered as progress).
-  if [ "$hash" = "$st_progress_seen_hash" ] || [ "$hash" = "$st_progress_hash" ]; then
-    return 0
-  fi
-  st_progress_seen_hash=$hash
-  if [ "$st_progress_ts" -gt 0 ] && [ "$entry_ts" -le $((st_progress_ts + secs - 1)) ]; then
-    rm_log "notify: $task progress throttled (${secs}s window, rev $rev)"
-    return 0
-  fi
-  text=$(printf 'Worker "%s" progress (rev %s, %s): %s' \
-    "$task" "$rev" "$(epoch_to_hm "$entry_ts")" "$message")
-  enqueue "$task" "progress" "working" "working" "$sig" "$text" >/dev/null
-  st_progress_ts=$entry_ts
-  st_progress_hash=$hash
-  st_progress_rev=$rev
-  return 0
-}
-
-# Long-turn watchdog: one notification per idle period while a task sits in
-# `working` without a new status write.
-check_long_turn() {  # <task> <status> <message> <rev> <ts>
-  local task=$1 status=$2 message=$3 rev=$4 ts=$5
-  local secs log_file line nts nrev key now_i age pane text
+# Name a degraded liveness situation instead of staying silent. Only `working`
+# tasks need liveness: for a terminal semantic status the status record is the
+# whole truth. One notification per cause and task.
+note_degraded() {  # <task> <status> <reason>
+  local task=$1 status=$2 reason=$3 key text
   [ "$status" = "working" ] || return 0
-  secs=$(config_secs RM_LONG_TURN_SECS 1200)
-  [ "$secs" -gt 0 ] || return 0
-  # Newest status-log entry (the recorded write time, not the file mtime).
-  log_file=$(rm_task_statuslog_file "$task")
-  nts=$ts
-  nrev=$rev
-  if [ -s "$log_file" ]; then
-    line=$(tail -n 1 "$log_file" 2>/dev/null || true)
-    if [ -n "$line" ]; then
-      IFS=$'\t' read -r nts nrev < <(
-        printf '%s' "$line" | jq -r '[(.ts // 0), (.rev // 0)] | @tsv' 2>/dev/null
-      ) || true
-    fi
+  key="degraded:$reason"
+  if [ -n "$st_error_sig" ] && [ "$st_error_sig" = "$key" ]; then
+    return 0
   fi
-  case "$nts" in ''|*[!0-9]*) nts=$ts ;; esac
-  case "$nrev" in ''|*[!0-9]*) nrev=$rev ;; esac
-  key="$nts:$nrev"
-  [ -n "$st_long_key" ] && [ "$st_long_key" = "$key" ] && return 0
-  now_i=$(date +%s)
-  age=$((now_i - nts))
-  [ "$age" -ge "$secs" ] || return 0
-  text=$(printf 'Worker "%s" has been "working" for %s without a status write (rev %s, last write %s).\nLast message: %s' \
-    "$task" "$(format_age "$age")" "$nrev" "$(epoch_to_hm "$nts")" "${message:-(none)}")
-  pane=$(rm_read_herdr_meta_field "$task" pane_id 2>/dev/null || true)
-  if [ -n "$pane" ]; then
-    text=$(printf '%s\nPane: %s' "$text" "$pane")
-  fi
-  enqueue "$task" "long-turn" "working" "working" "longturn:$key" "$text" >/dev/null
-  st_long_key=$key
-  st_long_at=$(now_ms)
+  case "$reason" in
+    no-herdr)
+      text=$(printf 'Worker "%s" is in status working but herdr is unavailable, so its liveness cannot be determined (degraded mode: status record only — no turn-ended detection for this task).' "$task")
+      ;;
+    no-pane)
+      text=$(printf 'Worker "%s" is in status working but no pane is on record (degraded mode: no pane — liveness and turn-ended detection are unavailable; its semantic status still reaches the manager).' "$task")
+      ;;
+    no-agent:*)
+      text=$(printf 'Worker "%s" is in status working but herdr has no agent in pane %s (degraded mode: no agent — liveness and turn-ended detection are unavailable; its semantic status still reaches the manager).' \
+        "$task" "${reason#no-agent:}")
+      ;;
+    *)
+      text=$(printf 'Worker "%s" is in status working but its liveness could not be determined (%s) — degraded mode: status record only.' "$task" "$reason")
+      ;;
+  esac
+  enqueue "$task" "error" "$status" "$status" "$key" "$text" >/dev/null
+  st_error_sig=$key
   return 0
 }
-# ---------------------------------------------------------------------------
-# artefact safety net (a file written without a status write)
-#
-# A worker that writes a blocking question, a done report or a last message and
-# never writes a status used to be invisible: the manager only polls the status
-# log. Track a signature over those files (content hash + size + mtime), persist
-# it with the status cursor, and enqueue one notification when a signature
-# changes and no status write covers it. First poll of a task seeds the
-# signatures, so an old question from a previous run never fires.
-# ---------------------------------------------------------------------------
 
-# Artefact table: <name>|<path helper>|<notification kind>|<statuses that cover it>
-ARTEFACT_SPECS=(
-  "question|rm_task_blocking_question_file|unreported-question|blocked"
-  "report|rm_task_done_report_file|unreported-report|completed failed"
-  "message|rm_task_lastmsg_file|unreported-message|completed failed"
-)
-
-# Spawn boilerplate: the worker extension writes this .lastmsg on session_start,
-# right after its 'working' status write. It is not a completion and must never
-# be reported as an unreported message, whenever the manager happens to poll.
-ARTEFACT_SPAWN_LASTMSG='Worker agent started and ready.'
-
-# Answer echo: rm_read_blocking_answer writes the answer it consumed into
-# .lastmsg before switching the status back to 'working'.
-ARTEFACT_ANSWER_ECHO_PREFIX='Received answer from main agent:'
-
-# True when an artefact change is benign and must never be an unreported-*.
-artefact_ignored() {  # <name> <file>
-  local name=$1 file=$2 content
-  [ "$name" = "message" ] || return 1
-  content=$(head -c 512 "$file" 2>/dev/null | tr -d '\r' || true)
-  # Spawn boilerplate (written with a trailing newline; compare trimmed).
-  local trimmed
-  trimmed=$(printf '%s' "$content" | tr -d '\n' \
-    | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-  [ "$trimmed" = "$ARTEFACT_SPAWN_LASTMSG" ] && return 0
-  # Answer echo written when the worker consumes a blocking answer.
-  trimmed=$(printf '%s' "$content" | sed -e 's/^[[:space:]]*//')
-  case "$trimmed" in
-    "$ARTEFACT_ANSWER_ECHO_PREFIX"*) return 0 ;;
-  esac
-  return 1
-}
-# mtime in nanoseconds (falls back to whole seconds when stat has no %N style).
-file_mtime_ns() {  # <file>
-  local ns
-  ns=$(stat -c %.9Y "$1" 2>/dev/null || true)
-  case "$ns" in
-    ''|*[!0-9.]*) ns=$(stat -c %Y "$1" 2>/dev/null || true); ns="${ns:-0}000000000" ;;
-  esac
-  printf '%s' "$ns" | tr -d '.'
-}
-
-# Signature of one artefact: content hash + size + mtime. Empty when absent.
-artefact_sig() {  # <file>
-  local file=$1 hash size mtime
-  [ -f "$file" ] || { printf ''; return 0; }
-  hash=$(sha1sum "$file" 2>/dev/null | cut -c1-16)
-  size=$(stat -c %s "$file" 2>/dev/null || printf '0')
-  mtime=$(file_mtime_ns "$file")
-  printf '%s|%s|%s' "${hash:-nohash}" "$size" "$mtime"
-}
-
-# Read one field of a persisted artefact entry ("" when the entry is absent).
-artefact_field() {  # <state-json> <name> <field>
-  printf '%s' "$1" | jq -r --arg n "$2" --arg f "$3" '(.artefacts[$n][$f]) // ""' 2>/dev/null \
-    || printf ''
-}
-
-# Has this artefact ever been seeded/persisted for the task?
-artefact_seen() {  # <state-json> <name>
-  printf '%s' "$1" | jq -r --arg n "$2" \
-    'if ((.artefacts // {}) | has($n)) then "1" else "0" end' 2>/dev/null || printf '0'
-}
-
-build_artefact_text() {  # <task> <name> <relpath> <status> <head>
-  local task=$1 name=$2 rel=$3 status=$4 headtext=$5 hint=""
-  case "$name" in
-    question)
-      hint=$'\n\nThe worker is probably waiting for an answer: use rm_answer_worker (or rm_check_worker) to read and answer it.' ;;
-    report)
-      hint=$'\n\nThe worker may have finished without reporting completion: use rm_check_worker to read the full report.' ;;
-    *)
-      hint=$'\n\nUse rm_check_worker to read it in full.' ;;
-  esac
-  printf 'Worker "%s" wrote %s without a matching status write (current status: %s).\nUnreported %s: %s\n\nFirst lines:\n%s%s' \
-    "$task" "$rel" "$status" "$name" "$rel" "${headtext:-(empty file)}" "$hint"
-}
-
-# Update the per-artefact cursor for one task. Prints the new artefact JSON.
-process_artefacts() {  # <task> <state-json> <status> <status-sig> <notified-status> <notified-sig>
-  local task=$1 state=$2 status=$3 sig=$4 st_notified_status=$5 st_notified_sig=$6
-  local spec name pathfn kind covering file asig amtime status_mtime out='{}'
-  local a_sig a_notified a_pending a_notified_at seen covered headtext rel
-  local grace_secs grace_ns any_status grace_delta
-  status_mtime=$(file_mtime_ns "$(rm_task_status_file "$task")")
-  grace_secs=$(config_secs RM_ARTEFACT_GRACE_SECS 5)
-  grace_ns=$((grace_secs * 1000000000))
-  any_status=$(config_flag RM_ARTEFACT_GRACE_ANY_STATUS)
-
-  for spec in "${ARTEFACT_SPECS[@]}"; do
-    IFS='|' read -r name pathfn kind covering <<<"$spec"
-    file=$($pathfn "$task")
-    asig=$(artefact_sig "$file")
-    a_notified=$(artefact_field "$state" "$name" notified_sig)
-    a_pending=$(artefact_field "$state" "$name" pending_sig)
-    a_notified_at=$(artefact_field "$state" "$name" notified_at)
-    case "$a_notified_at" in ''|*[!0-9]*) a_notified_at=0 ;; esac
-
-    if [ -z "$asig" ]; then
-      # Nothing on disk: forget any old signature so a later write fires.
-      out=$(printf '%s' "$out" | jq -c --arg n "$name" \
-        '.[$n] = {sig:"", notified_sig:"", pending_sig:"", notified_at:0}')
-      continue
-    fi
-
-    amtime=${asig##*|}
-    # Covered, in order:
-    #  1. benign boilerplate (spawn last message, answer echo) — never news;
-    #  2. the artefact is not newer than the current status write;
-    #  3. the artefact landed within RM_ARTEFACT_GRACE_SECS of the status write
-    #     that covers it (the worker tools write status then the artefact in the
-    #     same turn, so the two mtimes race). With RM_ARTEFACT_GRACE_ANY_STATUS=1
-    #     any status write for the task counts, not only the covering one;
-    #  4. the status that covers it has already been delivered to the manager.
-    # All of them suppress the duplicate for a normal blocked/completed notification.
-    covered=0
-    grace_delta=$((amtime - status_mtime))
-    if artefact_ignored "$name" "$file"; then
-      covered=1
-    elif [ "$amtime" -le "$status_mtime" ] 2>/dev/null; then
-      covered=1
-    elif [ "$grace_ns" -gt 0 ] && [ "$status_mtime" -gt 0 ] \
-         && [ "$grace_delta" -gt 0 ] && [ "$grace_delta" -le "$grace_ns" ] \
-         && { [ "$any_status" = "1" ] || status_covers "$covering" "$status"; }; then
-      covered=1
-    elif [ "$st_notified_sig" = "$sig" ]; then
-      case " $covering " in
-        *" $st_notified_status "*) covered=1 ;;
+# herdr turn/completion events: the event-based end-of-turn detection that
+# replaces every time-based heuristic.
+check_agent_state() {  # <task> <status> <rev> <ts>
+  local task=$1 status=$2 rev=$3 ts=$4
+  local agents pane astate arev aseq acseq key grace age text lf df qf
+  agents=$(rm_agent_list_json)
+  if [ -z "$agents" ] || [ "$agents" = "[]" ]; then
+    note_degraded "$task" "$status" "no-herdr"
+    return 0
+  fi
+  pane=$(rm_resolve_task_pane "$task" 2>/dev/null || true)
+  if [ -z "$pane" ]; then
+    note_degraded "$task" "$status" "no-pane"
+    return 0
+  fi
+  astate=$(rm_agent_field "$pane" agent_status)
+  if [ -z "$astate" ]; then
+    note_degraded "$task" "$status" "no-agent:$pane"
+    return 0
+  fi
+  case "$astate" in
+    done|idle)
+      # The agent stopped: an anomaly only while we still think it is working.
+      if [ "$status" != "working" ]; then return 0; fi
+      ;;
+    working)
+      # The agent is busy: an anomaly only while the status says it finished.
+      case "$status" in
+        completed|blocked|failed) : ;;
+        *) return 0 ;;
       esac
+      ;;
+    *) return 0 ;;
+  esac
+  arev=$(rm_agent_field "$pane" revision)
+  aseq=$(rm_agent_field "$pane" state_change_seq)
+  acseq=$(rm_agent_field "$pane" completion_seq)
+  key="$astate:$arev:$aseq"
+  # One notification per herdr event (persisted across restarts).
+  if [ -n "$st_agent_key" ] && [ "$st_agent_key" = "$key" ]; then
+    return 0
+  fi
+  # A status write younger than the grace window is a transition in flight: wait
+  # for the next poll instead of reporting a disagreement between the sources.
+  grace=$(config_secs RM_AGENT_STATE_GRACE_SECS 15)
+  age=$(( $(date +%s) - ts ))
+  case "$age" in ''|*[!0-9]*) age=0 ;; esac
+  if [ "$age" -lt "$grace" ]; then
+    return 0
+  fi
+  if [ "$status" = "working" ]; then
+    # Turn boundary without a status write: report the event and whatever the
+    # worker left behind, so the manager can act instead of guessing.
+    text=$(printf 'Worker "%s" finished its turn (herdr state: %s) but its status is still working (rev %s, %s ago).\nLast message: %s' \
+      "$task" "$astate" "$rev" "$(format_age "$age")" "$(file_head "$(rm_task_lastmsg_file "$task")" 3 | head -3)")
+    qf=$(file_head "$(rm_task_blocking_question_file "$task")" 5)
+    if [ -n "$qf" ]; then
+      text=$(printf '%s\nBlocking question: %s' "$text" "$qf")
     fi
-    # A_sig (previous observation) is unused for decisions, but persisting it
-    # keeps debug output honest about what the last poll actually saw.
-    a_sig=$asig
-
-    seen=$(artefact_seen "$state" "$name")
-    if [ "$seen" = "0" ]; then
-      # First poll for this task: seed silently (old files must not fire).
-      a_notified=$a_sig
-      a_pending=""
-    elif [ "$a_sig" = "$a_notified" ]; then
-      : # already reported (or covered) — nothing to do
-    elif [ "$covered" -eq 1 ]; then
-      a_notified=$a_sig
-      a_pending=""
-    elif [ "$a_sig" = "$a_pending" ]; then
-      # Stable for a full poll interval and still uncovered: it is unreported.
-      rel="state/workers/$(basename "$file")"
-      headtext=$(head -n 5 "$file" 2>/dev/null | sed -e 's/[[:space:]]*$//' || true)
-      enqueue "$task" "$kind" "$status" "$status" "artefact:$name:$a_sig" \
-        "$(build_artefact_text "$task" "$name" "$rel" "$status" "$headtext")" >/dev/null
-      a_notified=$a_sig
-      a_pending=""
-      a_notified_at=$(now_ms)
-    else
-      # Give the status write that usually follows an artefact one poll
-      # interval to land, so a single blocking event cannot notify twice.
-      a_pending=$a_sig
+    df=$(file_head "$(rm_task_done_report_file "$task")" 5)
+    if [ -n "$df" ]; then
+      text=$(printf '%s\nDone report: %s' "$text" "$df")
     fi
-
-    out=$(printf '%s' "$out" | jq -c --arg n "$name" --arg sig "$a_sig" \
-      --arg notified "$a_notified" --arg pending "$a_pending" \
-      --argjson notified_at "$a_notified_at" \
-      '.[$n] = {sig:$sig, notified_sig:$notified, pending_sig:$pending, notified_at:$notified_at}')
-  done
-  printf '%s' "$out"
+    text=$(printf '%s\nThe pane is idle: answer/nudge it (rm_answer_worker, rm_send.sh) or treat the report as the result.' "$text")
+    enqueue "$task" "turn-ended" "$status" "$status" "agent:$key" "$text" >/dev/null
+  else
+    text=$(printf 'Worker "%s" is running in herdr again (state: %s) but its status still says %s (rev %s, %s ago) — the semantic status is stale; peek at the pane (rm_peek.sh) before acting on it.' \
+      "$task" "$astate" "$status" "$rev" "$(format_age "$age")")
+    enqueue "$task" "error" "$status" "$status" "agent:$key" "$text" >/dev/null
+  fi
+  st_agent_pane=$pane
+  st_agent_state=$astate
+  st_agent_rev=$arev
+  st_agent_seq=$aseq
+  st_agent_cseq=$acseq
+  st_agent_key=$key
+  st_agent_at=$(now_ms)
+  return 0
 }
+
 # ---------------------------------------------------------------------------
 # transition detection
 # ---------------------------------------------------------------------------
 
 process_task() {  # <task-id>
   local task=$1
-  local fields status message ts rev sig state
+  local status_file fields status message ts rev sig state
   local st_last_seq st_last_sig st_last_status st_notified_sig st_notified_status st_notified_at
-  local st_progress_ts st_progress_hash st_progress_seen_hash st_progress_rev
-  local st_long_key st_long_at st_blocked_qsig
-  fields=$(read_status_fields "$task") || return 0
-  IFS=$'\t' read -r status message ts rev <<<"$fields" || true
-  [ -n "$status" ] || return 0
-  sig=$(status_sig "$status" "$message" "$ts" "$rev")
+  local st_blocked_qsig st_error_sig
+  local st_agent_pane st_agent_state st_agent_rev st_agent_seq st_agent_cseq st_agent_key st_agent_at
+
+  status_file=$(rm_task_status_file "$task")
   state=$(task_state_json "$task")
 
   # Defaults first: a missing/corrupt state file must not leave an unset variable.
@@ -545,35 +381,37 @@ process_task() {  # <task-id>
   st_notified_sig=""
   st_notified_status=""
   st_notified_at=0
-  st_progress_ts=0
-  st_progress_hash=""
-  st_progress_seen_hash=""
-  st_progress_rev=0
-  st_long_key=""
-  st_long_at=0
   st_blocked_qsig=""
+  st_error_sig=""
+  st_agent_pane=""
+  st_agent_state=""
+  st_agent_rev=0
+  st_agent_seq=0
+  st_agent_cseq=0
+  st_agent_key=""
+  st_agent_at=0
   if [ "$state" != null ]; then
     # Empty strings must survive the tab-separated read: bash's `read` collapses
     # consecutive IFS delimiters, so empty fields are sentinelled with "~".
     IFS=$'\t' read -r st_last_seq st_last_sig st_last_status st_notified_sig st_notified_status st_notified_at \
-      st_progress_ts st_progress_hash st_progress_seen_hash st_progress_rev \
-      st_long_key st_long_at st_blocked_qsig < <(
+      st_blocked_qsig st_error_sig st_agent_key st_agent_pane st_agent_state \
+      st_agent_rev st_agent_seq st_agent_cseq st_agent_at < <(
       printf '%s' "$state" | jq -r '[
         (.last_log_seq // 0), (.last_sig // ""), (.last_status // "unknown"),
         (.notified_sig // ""), (.notified_status // ""), (.notified_at // 0),
-        (.progress.last_ts // 0), (.progress.last_hash // ""),
-        (.progress.seen_hash // ""), (.progress.rev // 0),
-        (.long_turn.notified_key // ""), (.long_turn.notified_at // 0),
-        (.blocked.question_sig // "")
+        (.blocked.question_sig // ""), (.error_sig // ""),
+        (.agent.key // ""), (.agent.pane // ""), (.agent.state // ""),
+        (.agent.revision // 0), (.agent.state_change_seq // 0),
+        (.agent.completion_seq // 0), (.agent.notified_at // 0)
       ] | map(if . == "" then "~" else tostring end) | @tsv'
     ) || true
     local v
-    for v in st_last_sig st_notified_sig st_notified_status st_progress_hash \
-             st_progress_seen_hash st_long_key st_blocked_qsig; do
+    for v in st_last_sig st_notified_sig st_notified_status st_blocked_qsig \
+             st_error_sig st_agent_key st_agent_pane st_agent_state; do
       if [ "${!v}" = "~" ]; then printf -v "$v" '%s' ""; fi
     done
     # Numeric fields must be valid JSON numbers for the state write below.
-    for v in st_last_seq st_notified_at st_progress_ts st_progress_rev st_long_at; do
+    for v in st_last_seq st_notified_at st_agent_rev st_agent_seq st_agent_cseq st_agent_at; do
       case "${!v}" in
         ''|*[!0-9]*) printf -v "$v" '%s' 0 ;;
       esac
@@ -581,7 +419,32 @@ process_task() {  # <task-id>
     case "$st_last_status" in '~'|'') st_last_status=unknown ;; esac
   fi
 
-  local log_file log_count entry
+  fields=$(read_status_fields "$task") || fields=""
+  IFS=$'\t' read -r status message ts rev <<<"$fields" || true
+
+  if [ -z "$status" ]; then
+    # A status record we cannot read is an error, not silence: name it once per
+    # distinct content and keep going.
+    local errkey errtxt content_hash
+    if [ -f "$status_file" ]; then
+      content_hash=$(sha1sum "$status_file" 2>/dev/null | cut -c1-16)
+      errkey="status-unreadable:${content_hash:-none}"
+      errtxt=$(printf 'Worker "%s" has an unreadable status record (state/workers/%s): no usable status= line.\n\nFirst lines:\n%s\n\nUse rm_check_worker or rm_peek.sh to inspect the worker.' \
+        "$task" "$(basename "$status_file")" "$(file_head "$status_file" 5)")
+    else
+      errkey="status-missing"
+      errtxt=$(printf 'Worker "%s" has no status record; its semantic status (blocked/completed/failed) is unknown.' "$task")
+    fi
+    if [ "$st_error_sig" != "$errkey" ]; then
+      enqueue "$task" "error" "unknown" "unknown" "$errkey" "$errtxt" >/dev/null
+      st_error_sig=$errkey
+    fi
+    state_write "$task"
+    return 0
+  fi
+  sig=$(status_sig "$status" "$message" "$ts" "$rev")
+
+  local log_file log_count
   log_file=$(rm_task_statuslog_file "$task")
   log_count=0
   if [ -s "$log_file" ]; then
@@ -615,13 +478,7 @@ process_task() {  # <task-id>
       fi
       entry_sig=$(status_sig "$entry_status" "$entry_message" "$entry_ts" "$entry_rev")
       if [ "$st_notified_sig" != "$entry_sig" ] && should_notify "$prev" "$entry_status"; then
-        # Transitions (spawn->working, blocked, completed, failed) plus the
-        # blocked->blocked duplicate guard live in notify_transition.
-        notify_transition "$task" "$prev" "$entry_status" "$entry_message" \
-          "$entry_sig" "$entry_rev" "$entry_ts"
-      elif [ "$prev" = "working" ] && [ "$entry_status" = "working" ]; then
-        # Same status, new message: a throttled progress ping, not a transition.
-        maybe_notify_progress "$task" "$entry_message" "$entry_sig" "$entry_rev" "$entry_ts"
+        notify_transition "$task" "$prev" "$entry_status" "$entry_message" "$entry_sig"
       fi
       prev="$entry_status"
       prev_entry_sig="$entry_sig"
@@ -639,46 +496,41 @@ process_task() {  # <task-id>
   # Content check (not mtime): covers workers without a status log, a crash
   # between the atomic status rename and the log append, and skipped log lines.
   if [ "$sig" != "$st_last_sig" ]; then
-    if [ -z "$st_last_sig" ]; then
-      # First sight of this task. Do not spam for historical "working" writes,
-      # but surface a terminal state the manager may have missed.
-      if should_notify "unknown" "$status"; then
-        notify_transition "$task" "unknown" "$status" "$message" "$sig" "$rev" "$ts"
-      fi
-    elif [ "$st_notified_sig" != "$sig" ] && should_notify "$st_last_status" "$status"; then
-      notify_transition "$task" "$st_last_status" "$status" "$message" "$sig" "$rev" "$ts"
+    if [ -n "$st_last_sig" ] && [ "$st_notified_sig" != "$sig" ] \
+       && should_notify "$st_last_status" "$status"; then
+      notify_transition "$task" "$st_last_status" "$status" "$message" "$sig"
     fi
     st_last_sig="$sig"
     st_last_status="$status"
   fi
 
-  # Artefact safety net: a question/report/last message written without a
-  # status write is surfaced here (after the transitions above, so a status
-  # notification that covers it suppresses the duplicate).
-  local artefacts
-  artefacts=$(process_artefacts "$task" "$state" "$status" "$sig" \
-    "$st_notified_status" "$st_notified_sig")
+  # Liveness: herdr's event (turn finished / agent running again / degraded).
+  check_agent_state "$task" "$status" "$rev" "$ts"
 
-  # Long-turn watchdog: a task sitting in `working` with no new status write.
-  check_long_turn "$task" "$status" "$message" "$rev" "$ts"
+  state_write "$task"
+}
 
-  local new_state
+# Persist the poller cursor, dedupe keys and agent-state cursor for a task.
+state_write() {  # <task-id>
+  local task=$1
+  local state new_state
+  state=$(task_state_json "$task")
   new_state=$(jq -cn \
     --argjson last_log_seq "$st_last_seq" \
     --arg last_sig "$st_last_sig" --arg last_status "$st_last_status" \
     --arg notified_sig "$st_notified_sig" --arg notified_status "$st_notified_status" \
-    --argjson notified_at "$st_notified_at" --argjson artefacts "$artefacts" \
-    --argjson progress_ts "$st_progress_ts" --arg progress_hash "$st_progress_hash" \
-    --arg progress_seen "$st_progress_seen_hash" --argjson progress_rev "$st_progress_rev" \
-    --arg long_key "$st_long_key" --argjson long_at "$st_long_at" \
-    --arg blocked_qsig "$st_blocked_qsig" \
+    --argjson notified_at "$st_notified_at" \
+    --arg blocked_qsig "$st_blocked_qsig" --arg error_sig "$st_error_sig" \
+    --arg agent_pane "$st_agent_pane" --arg agent_state "$st_agent_state" \
+    --argjson agent_rev "$st_agent_rev" --argjson agent_seq "$st_agent_seq" \
+    --argjson agent_cseq "$st_agent_cseq" --arg agent_key "$st_agent_key" \
+    --argjson agent_at "$st_agent_at" \
     '{last_log_seq:$last_log_seq, last_sig:$last_sig, last_status:$last_status,
       notified_sig:$notified_sig, notified_status:$notified_status, notified_at:$notified_at,
-      artefacts:$artefacts,
-      progress:{last_ts:$progress_ts, last_hash:$progress_hash,
-                seen_hash:$progress_seen, rev:$progress_rev},
-      long_turn:{notified_key:$long_key, notified_at:$long_at},
-      blocked:{question_sig:$blocked_qsig}}')
+      blocked:{question_sig:$blocked_qsig}, error_sig:$error_sig,
+      agent:{pane:$agent_pane, state:$agent_state, revision:$agent_rev,
+             state_change_seq:$agent_seq, completion_seq:$agent_cseq,
+             key:$agent_key, notified_at:$agent_at}}')
   if [ "$state" != "$new_state" ]; then
     write_task_state "$task" "$new_state"
   fi
@@ -739,6 +591,36 @@ process_watch() {  # <watch-file>
     else
       done="true"
     fi
+  elif [ "$status" != "$target" ]; then
+    # A watch may target a herdr agent state (done/idle/working/blocked/unknown):
+    # herdr is the liveness authority, so a worker that never writes a status
+    # still fires its watch.
+    case "$target" in
+      done|idle|working|blocked|unknown)
+        local pane astate arev aseq akey
+        pane=$(rm_resolve_task_pane "$task" 2>/dev/null || true)
+        if [ -n "$pane" ]; then
+          astate=$(rm_agent_field "$pane" agent_status)
+          if [ -n "$astate" ] && [ "$astate" = "$target" ]; then
+            arev=$(rm_agent_field "$pane" revision)
+            aseq=$(rm_agent_field "$pane" state_change_seq)
+            akey="agent:$target:$arev:$aseq"
+            if [ "$akey" != "$last_notified_sig" ]; then
+              enqueue "$task" "watch" "$status" "$target" "$akey" \
+                "$(printf 'Worker "%s" reached herdr agent state "%s" (our status: %s, rev %s).\nThe worker did not report this itself; peek at the pane or read its last message.' \
+                  "$task" "$target" "$status" "$rev")" >/dev/null
+              last_notified_sig="$akey"
+              last_notified_at="$now"
+              if [ "$rearm" = "true" ]; then
+                created_at="$now"
+              else
+                done="true"
+              fi
+            fi
+          fi
+        fi
+        ;;
+    esac
   fi
 
   if [ "$done" = "true" ]; then
@@ -778,6 +660,10 @@ cmd_poll() {
     return 0
   fi
 
+  # One herdr agent list per poll (cached in this shell): the liveness signal
+  # for every task.
+  rm_agent_list_json >/dev/null 2>&1 || true
+
   local task
   while IFS= read -r task; do
     [ -n "$task" ] || continue
@@ -811,7 +697,7 @@ cmd_pending() {
   else
     jq -r --argjson acked "$acked" '
       select($acked[.id] != true) |
-      "\(.id)\t\(.task_id)\t\(.prev_status)->\(.status)\t\(.text | split("\n")[0])"
+      "\(.id)\t\(.task_id)\t\(.kind)\t\(.prev_status)->\(.status)\t\(.text | split("\n")[0])"
     ' "$RM_NOTIFY_QUEUE"
   fi
 }
@@ -882,8 +768,10 @@ cmd_clear() {
 cmd_debug() {
   local task=${1:-}
   [ -n "$task" ] || { usage >&2; exit 2; }
+  local state pane astate
+  state=$(task_state_json "$task")
   printf 'state: '
-  task_state_json "$task"
+  printf '%s\n' "$state"
   printf 'watch: '
   if [ -s "$(rm_notify_watch_file "$task")" ]; then cat "$(rm_notify_watch_file "$task")"; else printf 'none\n'; fi
   printf 'lock: '
@@ -894,26 +782,16 @@ cmd_debug() {
   else
     printf 'unavailable (%s)\n' "$RM_NOTIFY_LOCK"
   fi
-  printf 'knobs: progress=%ss (RM_PROGRESS_NOTIFY_SECS) long-turn=%ss (RM_LONG_TURN_SECS) artefact-grace=%ss (RM_ARTEFACT_GRACE_SECS, any-status=%s)\n' \
-    "$(config_secs RM_PROGRESS_NOTIFY_SECS 600)" \
-    "$(config_secs RM_LONG_TURN_SECS 1200)" \
-    "$(config_secs RM_ARTEFACT_GRACE_SECS 5)" \
-    "$(config_flag RM_ARTEFACT_GRACE_ANY_STATUS)"
-  printf 'progress: '
-  task_state_json "$task" | jq -c '.progress // {}' 2>/dev/null || printf '{}\n'
-  printf 'long-turn: '
-  task_state_json "$task" | jq -c '.long_turn // {}' 2>/dev/null || printf '{}\n'
-  printf 'blocked: '
-  task_state_json "$task" | jq -c '.blocked // {}' 2>/dev/null || printf '{}\n'
-  printf 'artefacts: '
-  task_state_json "$task" | jq -c '.artefacts // {}' 2>/dev/null || printf '{}\n'
-  printf 'artefact signatures (live):\n'
-  local spec name pathfn kind covering file
-  for spec in "${ARTEFACT_SPECS[@]}"; do
-    IFS='|' read -r name pathfn kind covering <<<"$spec"
-    file=$($pathfn "$task")
-    printf '  %-9s %s  (%s)\n' "$name" "$(artefact_sig "$file")" "$file"
-  done
+  printf 'knob: RM_AGENT_STATE_GRACE_SECS=%ss\n' "$(config_secs RM_AGENT_STATE_GRACE_SECS 15)"
+  printf 'pane: '
+  pane=$(rm_resolve_task_pane "$task" 2>/dev/null || true)
+  if [ -n "$pane" ]; then
+    printf '%s\n' "$pane"
+  else
+    printf 'none (degraded: no pane)\n'
+  fi
+  printf 'herdr: '
+  printf '%s\n' "$("$SCRIPT_DIR/rm-agent-state.sh" "$task" --json 2>&1 || true)"
   printf 'pending:\n'
   cmd_pending --json | jq -c --arg t "$task" 'select(.task_id == $t)'
 }
