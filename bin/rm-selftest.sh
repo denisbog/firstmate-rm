@@ -5,26 +5,24 @@
 #   1. delivery   manager -> worker pane: rm-send.sh puts the text in a real
 #                 herdr pane (verified by reading the pane back), the worker
 #                 process receives it with Enter, and failures are loud
-#   2. notify     worker -> manager: every status transition is queued exactly
-#                 once with previous -> new status, catch-up before the first
-#                 poll works, watches do not return stale results, timeouts and
-#                 re-arm work, and acks remove entries without duplicates
-#   2b. artefact   a question / done report / last message written without a
-#                 status write is surfaced exactly once (unreported-*), a normal
-#                 blocked/completed notification is not duplicated, an old
-#                 artefact present at the first poll does not fire, and the two
-#                 benign write races (spawn boilerplate last message, answer echo,
-#                 status-then-artefact within RM_ARTEFACT_GRACE_SECS) stay silent
+#   2. notify     semantic notifications: blocked/completed/failed fire once per
+#                 revision with previous -> new status, catch-up before the first
+#                 poll works, watch delivery has no stale results, timeouts and
+#                 re-arm work, acks remove entries without duplicates, two
+#                 concurrent polls enqueue one notification, and blocked -> blocked
+#                 with an unchanged question stays silent
+#   2b. herdr      liveness: herdr done/idle while the status is still working
+#                 fires one `turn-ended` (deduped on state_change_seq, carrying
+#                 the last message), a completion covers it, herdr working after
+#                 a completion is named as an `error`, an unreadable status record
+#                 is an `error`, degraded liveness (no pane / no herdr) is named
+#                 instead of silent, spawn produces no notification, and a watch
+#                 can target a herdr agent state. herdr is simulated through
+#                 RM_HERDR_BIN ($TEST_ROOT/fake-herdr/herdr)
 #   2c. answer     rm-answer.sh accepts a question file even when the worker's
 #                 status is stale (non-blocked), and refuses when there is none
-#   2d. progress   working -> working messages notify as `progress` once per
-#                 RM_PROGRESS_NOTIFY_SECS and never twice for the same message;
-#                 the long-turn watchdog fires once per idle period, re-arms after
-#                 a new write and ignores non-working tasks; concurrent polls
-#                 enqueue exactly one notification; blocked -> blocked with an
-#                 unchanged question is silent while a changed question notifies
-#   3. status     rm-status.sh view reports status / last write / notified /
-#                 watch / outbound
+#   3. status     rm-status.sh view reports STATUS / REV / LAST / HERDR / WATCH
+#                 plus delivery facts (queued notifications, outbound state)
 #   4. agent      (default) a real spawned pi worker reports working -> blocked
 #                 -> completed, consumes a manager message, and the manager side
 #                 records each notification exactly once
@@ -148,18 +146,14 @@ queue_count() {  # [task] [status]
   fi
 }
 
-artefact_count() {  # <task> <kind>
+kind_count() {  # <task> <kind>
   local task=$1 kind=$2 file="$RM_NOTIFY_QUEUE"
   [ -s "$file" ] || { printf '0'; return 0; }
   jq -s --arg t "$task" --arg k "$kind" \
     'map(select(.task_id == $t and .kind == $k)) | length' "$file"
 }
 
-# Count / read notifications of one kind for one task.
-kind_count() {  # <task> <kind>
-  artefact_count "$@"
-}
-
+# Read the text of one notification kind for one task.
 kind_text() {  # <task> <kind> -> text of the first matching notification
   local task=$1 kind=$2 file="$RM_NOTIFY_QUEUE"
   [ -s "$file" ] || { printf ''; return 0; }
@@ -373,21 +367,82 @@ else
 fi
 
 # ===========================================================================
-# 2. Notifications: transitions, catch-up, watches, retry/ack
+# 2. Semantic notifications: blocked/completed/failed, watches, retry/ack
 # ===========================================================================
-say "2. Notification queue (worker -> manager)"
-NOTIF_TASK="${SELFTEST_ID}-notif"
+say "2. Semantic notifications (worker -> manager)"
 
+# From here on herdr is simulated: the fake binary serves `agent list`/`agent get`
+# from $FAKE_HERDR_STATE, so liveness can be driven event by event without a
+# live session. RM_HERDR_BIN is injectable for exactly this reason.
+FAKE_HERDR_BIN="$TEST_ROOT/fake-herdr/herdr"
+mkdir -p "$(dirname "$FAKE_HERDR_BIN")"
+cat > "$FAKE_HERDR_BIN" <<'FAKE'
+#!/usr/bin/env bash
+# Fake herdr for the firstmate-rm selftest: serves agent list/get from
+# $FAKE_HERDR_STATE ({"<pane>": {"agent_status":..,"revision":..,
+# "state_change_seq":..,"completion_seq":..}}). Unknown args are ignored.
+set -u
+state_file=${FAKE_HERDR_STATE:-}
+[ -n "$state_file" ] && [ -f "$state_file" ] || { printf '{"error":"no state"}\n'; exit 1; }
+agents=$(jq -c '[ to_entries[] | {
+    pane_id:.key, agent:"pi", agent_status:(.value.agent_status // "unknown"),
+    revision:(.value.revision // 2), state_change_seq:(.value.state_change_seq // 1),
+    completion_seq:(.value.completion_seq // 0)
+  } ]' "$state_file" 2>/dev/null) || { printf '{"error":"bad state"}\n'; exit 1; }
+case "${1:-}" in
+  agent)
+    case "${2:-}" in
+      list) printf '{"id":"cli:agent:list","result":{"agents":%s,"type":"agent_list"}}\n' "$agents" ;;
+      get)
+        one=$(printf '%s' "$agents" | jq -c --arg p "${3:-}" 'map(select(.pane_id==$p)) | (.[0] // empty)')
+        [ -n "$one" ] || { printf '{"error":"no agent"}\n'; exit 1; }
+        printf '{"id":"cli:agent:get","result":{"agent":%s,"type":"agent_info"}}\n' "$one"
+        ;;
+      *) printf '{"error":"bad subcommand"}\n'; exit 1 ;;
+    esac
+    ;;
+  *) printf '{"error":"bad command"}\n'; exit 1 ;;
+esac
+FAKE
+chmod +x "$FAKE_HERDR_BIN"
+export FAKE_HERDR_STATE="$TEST_ROOT/herdr-agents.json"
+printf '{}' > "$FAKE_HERDR_STATE"
+export RM_HERDR_BIN="$FAKE_HERDR_BIN"
+
+# Set the simulated herdr state of a task's pane:
+#   fake_herdr_set <task> <agent_status> [revision] [state_change_seq] [completion_seq]
+fake_herdr_set() {
+  jq -c --arg p "$1:p1" --arg s "$2" --argjson r "${3:-2}" --argjson q "${4:-1}" \
+    --argjson c "${5:-0}" \
+    '.[$p] = {agent_status:$s, revision:$r, state_change_seq:$q, completion_seq:$c}' \
+    "$FAKE_HERDR_STATE" > "$FAKE_HERDR_STATE.tmp" && mv -f "$FAKE_HERDR_STATE.tmp" "$FAKE_HERDR_STATE"
+}
+
+# Wrap the status writer so every synthetic task gets a pane the fake herdr
+# serves, and herdr stays consistent with the semantic status it reports. Only
+# the explicit section-2b tests create a disagreement between the two sources.
+REAL_STATUS_WRITE=$(declare -f rm_status_write)
+eval "rm_status_write_lib${REAL_STATUS_WRITE#rm_status_write}"
+rm_status_write() {
+  local task=$1 status=$2
+  mkdir -p "$RM_STATE_OVERRIDE/workers"
+  if [ ! -f "$(rm_task_pane_file "$task")" ]; then
+    printf '%s:p1\n' "$task" > "$(rm_task_pane_file "$task")"
+  fi
+  rm_status_write_lib "$@"
+  case "$status" in
+    spawned|working)   fake_herdr_set "$task" working 2 1 ;;
+    blocked)           fake_herdr_set "$task" blocked 2 1 ;;
+    completed|failed)  fake_herdr_set "$task" idle 2 1 1 ;;
+  esac
+}
+
+NOTIF_TASK="${SELFTEST_ID}-notif"
 rm_status_write "$NOTIF_TASK" spawned "launched" 2>/dev/null
 rm_status_write "$NOTIF_TASK" working "step 1" 2>/dev/null
 poll
-assert_eq "spawned -> working is notified once" "1" "$(queue_count "$NOTIF_TASK" working)"
-assert_eq "working notification records previous status" "spawned" \
-  "$(jq -rs --arg t "$NOTIF_TASK" 'map(select(.task_id==$t and .status=="working"))[0].prev_status' "$RM_NOTIFY_QUEUE")"
-
-poll
-poll
-assert_eq "repeated polls do not duplicate a notification" "1" "$(queue_count "$NOTIF_TASK" working)"
+assert_eq "spawned/working writes are not notifications (liveness is herdr's job)" "0" \
+  "$(queue_count "$NOTIF_TASK")"
 
 rm_write_blocking_question "$NOTIF_TASK" "SELFTEST-QUESTION" 2>/dev/null
 rm_status_write "$NOTIF_TASK" blocked "need answer" 2>/dev/null
@@ -397,6 +452,8 @@ rm_status_write "$NOTIF_TASK" completed "finished" 2>/dev/null
 poll
 assert_eq "blocked notification queued once" "1" "$(queue_count "$NOTIF_TASK" blocked)"
 assert_eq "completed notification queued once" "1" "$(queue_count "$NOTIF_TASK" completed)"
+assert_eq "both semantic events are transition kinds" "2" \
+  "$(kind_count "$NOTIF_TASK" transition)"
 assert_eq "completion keeps previous status" "blocked" \
   "$(jq -rs --arg t "$NOTIF_TASK" 'map(select(.task_id==$t and .status=="completed"))[0].prev_status' "$RM_NOTIFY_QUEUE")"
 assert_contains "completion notification carries the last message" \
@@ -417,7 +474,10 @@ rm_status_write "$CATCHUP_TASK" working "go" 2>/dev/null
 rm_status_write "$CATCHUP_TASK" completed "done before poll" 2>/dev/null
 assert_eq "no notifications before the manager polls" "0" "$(queue_count "$CATCHUP_TASK")"
 poll
-assert_eq "completion written before the first poll is still notified" "1" "$(queue_count "$CATCHUP_TASK" completed)"
+assert_eq "completion written before the first poll is still notified" "1" \
+  "$(queue_count "$CATCHUP_TASK" completed)"
+assert_eq "the intermediate working write is not notified" "1" \
+  "$(queue_count "$CATCHUP_TASK")"
 
 # Several writes inside one poll interval must not collapse.
 BURST_TASK="${SELFTEST_ID}-burst"
@@ -427,8 +487,33 @@ rm_status_write "$BURST_TASK" working "c" 2>/dev/null
 rm_status_write "$BURST_TASK" blocked "d" 2>/dev/null
 rm_status_write "$BURST_TASK" completed "e" 2>/dev/null
 poll
-assert_eq "two blocked transitions inside one interval are both queued" "2" "$(queue_count "$BURST_TASK" blocked)"
+assert_eq "two blocked transitions inside one interval are both queued" "2" \
+  "$(queue_count "$BURST_TASK" blocked)"
 assert_eq "the final completion is queued" "1" "$(queue_count "$BURST_TASK" completed)"
+
+# A re-reported blocked state with an unchanged question is silent; a changed
+# question notifies again.
+BLOCK_TASK="${SELFTEST_ID}-blockrepeat"
+rm_status_write "$BLOCK_TASK" working "busy" 2>/dev/null
+poll
+rm_write_blocking_question "$BLOCK_TASK" "SELFTEST-SAME-QUESTION" 2>/dev/null
+rm_status_write "$BLOCK_TASK" blocked "waiting for an answer" 2>/dev/null
+poll
+assert_eq "the first blocked transition is notified" "1" "$(queue_count "$BLOCK_TASK" blocked)"
+rm_status_write "$BLOCK_TASK" blocked "still waiting" 2>/dev/null
+poll
+poll
+assert_eq "blocked -> blocked with an unchanged question is silenced" "1" \
+  "$(queue_count "$BLOCK_TASK" blocked)"
+rm_write_blocking_question "$BLOCK_TASK" "SELFTEST-CHANGED-QUESTION" 2>/dev/null
+rm_status_write "$BLOCK_TASK" blocked "different question" 2>/dev/null
+poll
+poll
+assert_eq "a changed blocking question notifies again" "2" \
+  "$(queue_count "$BLOCK_TASK" blocked)"
+assert_contains "the re-notification carries the new question" \
+  "$(jq -rs --arg t "$BLOCK_TASK" 'map(select(.task_id==$t and .status=="blocked"))[1].text' "$RM_NOTIFY_QUEUE")" \
+  "SELFTEST-CHANGED-QUESTION"
 
 # Watch registered while already at target: no stale early return, no duplicate,
 # and the next transition still reaches the manager.
@@ -440,12 +525,14 @@ poll   # manager has now seen the first completion
 assert_eq "watch file exists for an already-at-target status" "1" \
   "$(ls "$RM_NOTIFY_DIR/watches" 2>/dev/null | grep -c "^$WATCH_TASK.json$" || true)"
 poll
-assert_eq "already-at-target watch does not duplicate the old completion" "1" "$(queue_count "$WATCH_TASK" completed)"
+assert_eq "already-at-target watch does not duplicate the old completion" "1" \
+  "$(queue_count "$WATCH_TASK" completed)"
 rm_status_write "$WATCH_TASK" working "second round" 2>/dev/null
 poll
 rm_status_write "$WATCH_TASK" completed "second completion" 2>/dev/null
 poll
-assert_eq "the next completion after the stale watch is notified" "2" "$(queue_count "$WATCH_TASK" completed)"
+assert_eq "the next completion after the stale watch is notified" "2" \
+  "$(queue_count "$WATCH_TASK" completed)"
 if [ -f "$RM_NOTIFY_DIR/watches/$WATCH_TASK.json" ]; then
   fail "non-rearm watch removed after firing"
 else
@@ -462,7 +549,8 @@ rm_status_write "$REARM_TASK" working "c" 2>/dev/null
 poll
 rm_status_write "$REARM_TASK" completed "d" 2>/dev/null
 poll
-assert_eq "re-armed watch reports both completions exactly once each" "2" "$(queue_count "$REARM_TASK" completed)"
+assert_eq "re-armed watch reports both completions exactly once each" "2" \
+  "$(queue_count "$REARM_TASK" completed)"
 assert_eq "re-armed watch is still armed" "1" \
   "$([ -f "$RM_NOTIFY_DIR/watches/$REARM_TASK.json" ] && echo 1 || echo 0)"
 
@@ -492,125 +580,165 @@ RETRY_ID=$("$NOTIFY" pending --json | jq -r --arg t "$RETRY_TASK" 'select(.task_
 assert_eq "ack clears the retried notification" "0" "$(pending_count "$RETRY_TASK")"
 
 # ===========================================================================
-# 2b. Artefact safety net: a file written without a status write
+# 2b. Liveness = herdr: turn-ended, contradictions and degraded mode
 # ===========================================================================
-say "2b. Artefact safety net (question / report / last message without a status)"
+say "2b. herdr liveness: turn-ended, contradictions, degraded mode"
 
-ARTEFACT_TASK="${SELFTEST_ID}-artefact"
-rm_status_write "$ARTEFACT_TASK" working "step 1" 2>/dev/null
-poll   # seed the task's cursor and artefact signatures
-rm_write_blocking_question "$ARTEFACT_TASK" "SELFTEST-UNREPORTED-QUESTION"
-poll   # first sighting: pending observation only
-assert_eq "an unreported question does not fire on the poll that first sees it" "0" \
-  "$(artefact_count "$ARTEFACT_TASK" unreported-question)"
-poll   # stable for one interval and still uncovered -> notify
-assert_eq "a question written without a status write is notified" "1" \
-  "$(artefact_count "$ARTEFACT_TASK" unreported-question)"
-assert_contains "the artefact notification names the task and the file" \
-  "$(jq -rs --arg t "$ARTEFACT_TASK" 'map(select(.task_id==$t and .kind=="unreported-question"))[0].text' "$RM_NOTIFY_QUEUE" 2>/dev/null || true)" \
-  "state/workers/$ARTEFACT_TASK.blocking-question"
-assert_contains "the artefact notification carries the first lines of the file" \
-  "$(jq -rs --arg t "$ARTEFACT_TASK" 'map(select(.task_id==$t and .kind=="unreported-question"))[0].text' "$RM_NOTIFY_QUEUE" 2>/dev/null || true)" \
-  "SELFTEST-UNREPORTED-QUESTION"
-poll
-poll
-assert_eq "the artefact notification is not duplicated by repeated polls" "1" \
-  "$(artefact_count "$ARTEFACT_TASK" unreported-question)"
-assert_contains "debug prints the artefact signature" \
-  "$("$NOTIFY" debug "$ARTEFACT_TASK" 2>&1)" "artefact signatures"
+# Agent-state helper sanity: the pane resolves and herdr's view is reported.
+assert_eq "the pane file resolves to the simulated pane" "$NOTIF_TASK:p1" \
+  "$(rm_resolve_task_pane "$NOTIF_TASK")"
+fake_herdr_set "$NOTIF_TASK" idle 2 5 1
+assert_contains "rm-agent-state.sh reports the live state" \
+  "$("$SCRIPT_DIR/rm-agent-state.sh" "$NOTIF_TASK" 2>&1)" "agent_status=idle"
+assert_contains "rm-agent-state.sh --list returns every simulated agent" \
+  "$("$SCRIPT_DIR/rm-agent-state.sh" --list --json 2>&1)" "\"pane\":\"$NOTIF_TASK:p1\""
+assert_contains "rm-agent-state.sh fails soft for an unknown task" \
+  "$("$SCRIPT_DIR/rm-agent-state.sh" "${SELFTEST_ID}-nosuch" 2>&1)" "no pane known for task"
 
-# A worker that writes a report/message and then reports completion must not be
-# notified twice: the completion notification already carries them.
-rm_write_last_message "$ARTEFACT_TASK" "selftest: covered message" 2>/dev/null
-rm_write_done_report "$ARTEFACT_TASK" "selftest: covered report" 2>/dev/null
-rm_status_write "$ARTEFACT_TASK" completed "finished" 2>/dev/null
+# (a) turn-ended fires once on working -> herdr done while the status is working.
+TE_TASK="${SELFTEST_ID}-turnended"
+rm_status_write "$TE_TASK" working "busy on the task" 2>/dev/null
+rm_write_last_message "$TE_TASK" "selftest: turn ended, nothing reported" 2>/dev/null
 poll
-poll
-assert_eq "a done report covered by a completion is not notified as an artefact" "0" \
-  "$(artefact_count "$ARTEFACT_TASK" unreported-report)"
-assert_eq "a last message covered by a completion is not notified as an artefact" "0" \
-  "$(artefact_count "$ARTEFACT_TASK" unreported-message)"
+assert_eq "a working status with herdr working is not an anomaly" "0" \
+  "$(kind_count "$TE_TASK" turn-ended)"
+fake_herdr_set "$TE_TASK" done 3 41 41
+poll_with RM_AGENT_STATE_GRACE_SECS=0
+poll_with RM_AGENT_STATE_GRACE_SECS=0
+assert_eq "herdr done while the status is working fires one turn-ended" "1" \
+  "$(kind_count "$TE_TASK" turn-ended)"
+assert_contains "the turn-ended text names the revision" \
+  "$(kind_text "$TE_TASK" turn-ended)" "but its status is still working (rev 1,"
+assert_contains "the turn-ended text carries the last message" \
+  "$(kind_text "$TE_TASK" turn-ended)" "selftest: turn ended, nothing reported"
 
-# A done report written while the worker is still "working" is a protocol error
-# and must reach the manager anyway.
-REPORT_TASK="${SELFTEST_ID}-report"
-rm_status_write "$REPORT_TASK" working "busy" 2>/dev/null
+# (b) no turn-ended when a semantic status write covers it.
+COVER_TASK="${SELFTEST_ID}-covered"
+rm_status_write "$COVER_TASK" working "busy" 2>/dev/null
 poll
-rm_write_done_report "$REPORT_TASK" "SELFTEST-ORPHAN-REPORT" 2>/dev/null
-poll
-poll
-assert_eq "a done report written while working is notified as an artefact" "1" \
-  "$(artefact_count "$REPORT_TASK" unreported-report)"
-assert_contains "the artefact notification includes the report text" \
-  "$(jq -rs --arg t "$REPORT_TASK" 'map(select(.task_id==$t and .kind=="unreported-report"))[0].text' "$RM_NOTIFY_QUEUE" 2>/dev/null || true)" \
-  "SELFTEST-ORPHAN-REPORT"
+rm_status_write "$COVER_TASK" completed "finished properly" 2>/dev/null
+fake_herdr_set "$COVER_TASK" done 3 51 51
+poll_with RM_AGENT_STATE_GRACE_SECS=0
+poll_with RM_AGENT_STATE_GRACE_SECS=0
+assert_eq "a completion covers the turn-ended anomaly" "0" \
+  "$(kind_count "$COVER_TASK" turn-ended)"
+assert_eq "the completion itself is notified once" "1" \
+  "$(queue_count "$COVER_TASK" completed)"
 
-# Old artefacts present at the first poll (manager restart / previous run) must
-# not fire: the signature is seeded on first sight.
-OLDART_TASK="${SELFTEST_ID}-oldartefact"
-rm_status_write "$OLDART_TASK" working "old run" 2>/dev/null
-rm_write_blocking_question "$OLDART_TASK" "SELFTEST-OLD-QUESTION" 2>/dev/null
-poll
-poll
-poll
-assert_eq "an old artefact present at the first poll does not fire" "0" \
-  "$(artefact_count "$OLDART_TASK" unreported-question)"
+# (c) the same herdr event (state_change_seq) is never notified twice; a new
+# event does notify again.
+fake_herdr_set "$TE_TASK" done 3 41 41
+poll_with RM_AGENT_STATE_GRACE_SECS=0
+poll_with RM_AGENT_STATE_GRACE_SECS=0
+assert_eq "the same state_change_seq is not re-notified" "1" \
+  "$(kind_count "$TE_TASK" turn-ended)"
+fake_herdr_set "$TE_TASK" idle 4 42 42
+poll_with RM_AGENT_STATE_GRACE_SECS=0
+poll_with RM_AGENT_STATE_GRACE_SECS=0
+assert_eq "a new herdr event notifies again" "2" "$(kind_count "$TE_TASK" turn-ended)"
 
-# Spawn sequence: the worker extension writes a 'working' status and then the
-# boilerplate last message ("Worker agent started and ready."). It races the
-# manager's poll, so the artefact net used to fire 'unreported-message' for a
-# perfectly normal spawn. The boilerplate is ignored outright.
+# (d) reverse anomaly: the agent runs again while the status says completed.
+BACK_TASK="${SELFTEST_ID}-running-again"
+rm_status_write "$BACK_TASK" completed "looks finished" 2>/dev/null
+fake_herdr_set "$BACK_TASK" idle 2 60 1
+poll
+fake_herdr_set "$BACK_TASK" working 5 61
+poll_with RM_AGENT_STATE_GRACE_SECS=0
+poll_with RM_AGENT_STATE_GRACE_SECS=0
+assert_eq "herdr working after a completion is named as an error" "1" \
+  "$(jq -s --arg t "$BACK_TASK" 'map(select(.task_id==$t and .kind=="error")) | length' "$RM_NOTIFY_QUEUE")"
+assert_contains "the contradiction text names both sources" \
+  "$(jq -rs --arg t "$BACK_TASK" 'map(select(.task_id==$t and .kind=="error"))[0].text' "$RM_NOTIFY_QUEUE")" \
+  "running in herdr again"
+assert_contains "the contradiction text names the stale status" \
+  "$(jq -rs --arg t "$BACK_TASK" 'map(select(.task_id==$t and .kind=="error"))[0].text' "$RM_NOTIFY_QUEUE")" \
+  "still says completed"
+
+# (e) degraded mode: no pane on record is named, never silent.
+DEGRADED_TASK="${SELFTEST_ID}-degraded"
+rm_status_write "$DEGRADED_TASK" working "no pane for this one" 2>/dev/null
+rm -f "$RM_STATE_OVERRIDE/workers/$DEGRADED_TASK.pane"
+rm -f "$RM_HERDR_META_DIR/$DEGRADED_TASK.meta"
+poll
+poll
+assert_eq "a working task without a pane reports degraded mode once" "1" \
+  "$(jq -s --arg t "$DEGRADED_TASK" 'map(select(.task_id==$t and .kind=="error")) | length' "$RM_NOTIFY_QUEUE")"
+assert_contains "the degraded notification names the degraded mode" \
+  "$(jq -rs --arg t "$DEGRADED_TASK" 'map(select(.task_id==$t and .kind=="error"))[0].text' "$RM_NOTIFY_QUEUE")" \
+  "degraded mode: no pane"
+
+# (f) fallback when herdr is absent altogether: named, no crash.
+NOHERDR_TASK="${SELFTEST_ID}-noherdr"
+rm_status_write "$NOHERDR_TASK" working "herdr missing" 2>/dev/null
+RM_HERDR_BIN=/nonexistent "$NOTIFY" poll --quiet >/dev/null 2>&1 \
+  || fail "poll crashed with a missing herdr binary"
+RM_HERDR_BIN=/nonexistent "$NOTIFY" poll --quiet >/dev/null 2>&1 \
+  || fail "poll crashed with a missing herdr binary"
+assert_eq "a missing herdr binary reports degraded mode once" "1" \
+  "$(jq -s --arg t "$NOHERDR_TASK" 'map(select(.task_id==$t and .kind=="error")) | length' "$RM_NOTIFY_QUEUE")"
+assert_contains "the degraded text names the missing herdr" \
+  "$(jq -rs --arg t "$NOHERDR_TASK" 'map(select(.task_id==$t and .kind=="error"))[0].text' "$RM_NOTIFY_QUEUE")" \
+  "herdr is unavailable"
+# The semantic statuses still flow in degraded mode.
+rm_status_write "$NOHERDR_TASK" completed "reported anyway" 2>/dev/null
+RM_HERDR_BIN=/nonexistent "$NOTIFY" poll --quiet >/dev/null 2>&1
+assert_eq "semantic transitions still reach the manager in degraded mode" "1" \
+  "$(queue_count "$NOHERDR_TASK" completed)"
+
+# (g) an unreadable status record is an error, not silence.
+BAD_TASK="${SELFTEST_ID}-badstatus"
+printf 'this is not a status record\n' > "$RM_STATE_OVERRIDE/workers/$BAD_TASK.status"
+poll
+poll
+assert_eq "an unreadable status record is reported as an error" "1" \
+  "$(jq -s --arg t "$BAD_TASK" 'map(select(.task_id==$t and .kind=="error")) | length' "$RM_NOTIFY_QUEUE")"
+assert_contains "the error names the file" \
+  "$(jq -rs --arg t "$BAD_TASK" 'map(select(.task_id==$t and .kind=="error"))[0].text' "$RM_NOTIFY_QUEUE")" \
+  "$BAD_TASK.status"
+
+# (h) no notification at spawn: status writes plus the boilerplate last message.
 SPAWNSEQ_TASK="${SELFTEST_ID}-spawnseq"
 rm_status_write "$SPAWNSEQ_TASK" spawned "Worker agent launched" 2>/dev/null
 rm_status_write "$SPAWNSEQ_TASK" working "Worker deployed" 2>/dev/null
-poll   # the manager sees the spawn transition before the boilerplate lands
-SPAWNSEQ_BASE=$(queue_count "$SPAWNSEQ_TASK")
+poll
 printf 'Worker agent started and ready.\n' \
   > "$RM_STATE_OVERRIDE/workers/$SPAWNSEQ_TASK.lastmsg"
 rm_status_write "$SPAWNSEQ_TASK" working "Worker pi agent started" 2>/dev/null
 poll
 poll
 poll
-assert_eq "the spawn boilerplate is not an unreported completion" "0" \
-  "$(artefact_count "$SPAWNSEQ_TASK" unreported-message)"
-assert_eq "the spawn sequence adds no notification (no progress ping either)" \
-  "$SPAWNSEQ_BASE" "$(queue_count "$SPAWNSEQ_TASK")"
+assert_eq "the spawn sequence produces zero notifications" "0" \
+  "$(queue_count "$SPAWNSEQ_TASK")"
 
-# Answer echo: rm_read_blocking_answer writes the answer into .lastmsg before it
-# switches the status back to 'working'; a poll landing in between must not fire.
-ECHO_TASK="${SELFTEST_ID}-echo"
-rm_status_write "$ECHO_TASK" working "waiting for an answer" 2>/dev/null
-poll
-printf 'Received answer from main agent: SELFTEST-ANSWER-ECHO\n' \
-  > "$RM_STATE_OVERRIDE/workers/$ECHO_TASK.lastmsg"
-poll
-poll
-poll
-assert_eq "the answer echo in .lastmsg is not an unreported message" "0" \
-  "$(artefact_count "$ECHO_TASK" unreported-message)"
+# (i) two concurrent polls enqueue exactly one notification (flock).
+CONC_TASK="${SELFTEST_ID}-concurrent"
+rm_status_write "$CONC_TASK" blocked "concurrent write" 2>/dev/null
+"$NOTIFY" poll --quiet >/dev/null 2>&1 &
+"$NOTIFY" poll --quiet >/dev/null 2>&1 &
+wait
+assert_eq "two concurrent polls enqueue exactly one notification" "1" \
+  "$(queue_count "$CONC_TASK" blocked)"
 
-# Ordering race: the covering status write lands just before the artefact (the
-# worker tools write status then the file). The grace window covers it.
-RACE_TASK="${SELFTEST_ID}-race"
-rm_status_write "$RACE_TASK" working "busy" 2>/dev/null
+# (j) a watch may target a herdr agent state, so a worker that never reports a
+# status still fires its watch.
+HWATCH_TASK="${SELFTEST_ID}-herdrwatch"
+rm_status_write "$HWATCH_TASK" working "will never report" 2>/dev/null
 poll
-rm_status_write "$RACE_TASK" completed "done" 2>/dev/null
-printf 'selftest: late last message\n' \
-  > "$RM_STATE_OVERRIDE/workers/$RACE_TASK.lastmsg"
+"$NOTIFY" watch "$HWATCH_TASK" done 120 >/dev/null 2>&1
+poll
+assert_eq "a herdr watch does not fire while the agent is working" "0" \
+  "$(jq -s --arg t "$HWATCH_TASK" 'map(select(.task_id==$t and .kind=="watch")) | length' "$RM_NOTIFY_QUEUE")"
+fake_herdr_set "$HWATCH_TASK" done 6 71 71
 poll
 poll
-assert_eq "an artefact inside the grace window of its covering status is covered" "0" \
-  "$(artefact_count "$RACE_TASK" unreported-message)"
-assert_eq "the covering completion is still notified once" "1" \
-  "$(queue_count "$RACE_TASK" completed)"
+assert_eq "a herdr watch fires when herdr reports done" "1" \
+  "$(jq -s --arg t "$HWATCH_TASK" 'map(select(.task_id==$t and .kind=="watch")) | length' "$RM_NOTIFY_QUEUE")"
+assert_contains "the herdr watch text names the agent state" \
+  "$(jq -rs --arg t "$HWATCH_TASK" 'map(select(.task_id==$t and .kind=="watch"))[0].text' "$RM_NOTIFY_QUEUE")" \
+  'herdr agent state "done"'
+assert_eq "the fired herdr watch is removed" "0" \
+  "$([ -f "$RM_NOTIFY_DIR/watches/$HWATCH_TASK.json" ] && echo 1 || echo 0)"
 
-# The grace window is an env knob and shows up in the debug output, so an
-# operator can see (and widen/narrow) the window an artefact was judged against.
-assert_contains "debug prints the artefact grace window" \
-  "$(RM_ARTEFACT_GRACE_SECS=2 "$NOTIFY" debug "$RACE_TASK" 2>&1)" "artefact-grace=2s"
-assert_contains "debug prints the progress and long-turn knobs" \
-  "$(RM_PROGRESS_NOTIFY_SECS=7 RM_LONG_TURN_SECS=8 "$NOTIFY" debug "$RACE_TASK" 2>&1)" \
-  "progress=7s (RM_PROGRESS_NOTIFY_SECS) long-turn=8s (RM_LONG_TURN_SECS)"
 # ===========================================================================
 # 2c. Answering a worker whose status is stale (question file gate)
 # ===========================================================================
@@ -639,131 +767,29 @@ assert_eq "a refused answer writes no answer file" "0" \
   "$([ -f "$RM_STATE_OVERRIDE/workers/$REFUSE_TASK.blocking-answer" ] && echo 1 || echo 0)"
 
 # ===========================================================================
-# 2d. Progress, long-turn watchdog and duplicate suppression
-# ===========================================================================
-say "2d. Progress throttling, long-turn watchdog, duplicate suppression"
-
-# Progress: a working -> working write with a new message notifies once, then
-# throttles inside RM_PROGRESS_NOTIFY_SECS; the same message is never re-sent.
-PROG_TASK="${SELFTEST_ID}-progress"
-rm_status_write "$PROG_TASK" spawned "launched" 2>/dev/null
-rm_status_write "$PROG_TASK" working "step 1" 2>/dev/null
-poll
-assert_eq "the spawn transition is notified before progress starts" "1" \
-  "$(queue_count "$PROG_TASK" working)"
-sleep 2.2
-rm_status_write "$PROG_TASK" working "step 2" 2>/dev/null
-poll_with RM_PROGRESS_NOTIFY_SECS=2
-assert_eq "a working -> working write with a new message is a progress notification" "1" \
-  "$(kind_count "$PROG_TASK" progress)"
-assert_contains "the progress text leads with the task and the revision" \
-  "$(kind_text "$PROG_TASK" progress)" "Worker \"$PROG_TASK\" progress (rev 3, "
-rm_status_write "$PROG_TASK" working "step 3 too soon" 2>/dev/null
-poll_with RM_PROGRESS_NOTIFY_SECS=2
-assert_eq "a second progress write inside the window is throttled" "1" \
-  "$(kind_count "$PROG_TASK" progress)"
-sleep 2.2
-rm_status_write "$PROG_TASK" working "step 4" 2>/dev/null
-poll_with RM_PROGRESS_NOTIFY_SECS=2
-assert_eq "progress resumes after the window" "2" "$(kind_count "$PROG_TASK" progress)"
-sleep 2.2
-rm_status_write "$PROG_TASK" working "step 4" 2>/dev/null
-poll_with RM_PROGRESS_NOTIFY_SECS=2
-assert_eq "the same progress message is never notified twice" "2" \
-  "$(kind_count "$PROG_TASK" progress)"
-assert_eq "progress never counts as a status transition" "1" \
-  "$(jq -rs --arg t "$PROG_TASK" 'map(select(.task_id==$t and .kind=="transition" and .status=="working")) | length' "$RM_NOTIFY_QUEUE")"
-
-# RM_PROGRESS_NOTIFY_SECS=0 disables progress notifications entirely.
-PROGOFF_TASK="${SELFTEST_ID}-progressoff"
-rm_status_write "$PROGOFF_TASK" working "a" 2>/dev/null
-poll_with RM_PROGRESS_NOTIFY_SECS=0
-sleep 1.1
-rm_status_write "$PROGOFF_TASK" working "b" 2>/dev/null
-poll_with RM_PROGRESS_NOTIFY_SECS=0
-assert_eq "RM_PROGRESS_NOTIFY_SECS=0 disables progress notifications" "0" \
-  "$(kind_count "$PROGOFF_TASK" progress)"
-
-# Long-turn: a working task with no new status write fires one watchdog
-# notification per idle period and re-arms when a newer entry lands.
-LONG_TASK="${SELFTEST_ID}-longturn"
-rm_status_write "$LONG_TASK" working "working on something" 2>/dev/null
-poll
-rm_status_write "$LONG_TASK" working "working on something" 2>/dev/null
-poll_with RM_LONG_TURN_SECS=2 RM_PROGRESS_NOTIFY_SECS=0
-assert_eq "a fresh working status does not fire the long-turn watchdog" "0" \
-  "$(kind_count "$LONG_TASK" long-turn)"
-sleep 2.2
-poll_with RM_LONG_TURN_SECS=2 RM_PROGRESS_NOTIFY_SECS=0
-poll_with RM_LONG_TURN_SECS=2 RM_PROGRESS_NOTIFY_SECS=0
-assert_eq "an idle working task fires one long-turn watchdog" "1" \
-  "$(kind_count "$LONG_TASK" long-turn)"
-assert_contains "the long-turn text carries the message and the age" \
-  "$(kind_text "$LONG_TASK" long-turn)" "Last message: working on something"
-rm_status_write "$LONG_TASK" working "made progress" 2>/dev/null
-poll_with RM_LONG_TURN_SECS=2 RM_PROGRESS_NOTIFY_SECS=0
-assert_eq "a new status write re-arms without firing immediately" "1" \
-  "$(kind_count "$LONG_TASK" long-turn)"
-sleep 2.2
-poll_with RM_LONG_TURN_SECS=2 RM_PROGRESS_NOTIFY_SECS=0
-assert_eq "the watchdog fires again for the next idle period" "2" \
-  "$(kind_count "$LONG_TASK" long-turn)"
-
-# The watchdog must not fire for a task that is not working.
-IDLE_TASK="${SELFTEST_ID}-notworking"
-rm_status_write "$IDLE_TASK" completed "finished" 2>/dev/null
-poll
-sleep 1.2
-poll_with RM_LONG_TURN_SECS=1 RM_PROGRESS_NOTIFY_SECS=0
-assert_eq "the long-turn watchdog ignores non-working tasks" "0" \
-  "$(kind_count "$IDLE_TASK" long-turn)"
-
-# Two concurrent polls must enqueue exactly one notification (flock).
-CONC_TASK="${SELFTEST_ID}-concurrent"
-rm_status_write "$CONC_TASK" working "concurrent write" 2>/dev/null
-"$NOTIFY" poll --quiet >/dev/null 2>&1 &
-"$NOTIFY" poll --quiet >/dev/null 2>&1 &
-wait
-assert_eq "two concurrent polls enqueue exactly one notification" "1" \
-  "$(queue_count "$CONC_TASK" working)"
-
-# blocked -> blocked with an unchanged question is silenced; a changed question
-# notifies again.
-BLOCK_TASK="${SELFTEST_ID}-blockrepeat"
-rm_status_write "$BLOCK_TASK" working "busy" 2>/dev/null
-poll
-rm_write_blocking_question "$BLOCK_TASK" "SELFTEST-SAME-QUESTION" 2>/dev/null
-rm_status_write "$BLOCK_TASK" blocked "waiting for an answer" 2>/dev/null
-poll
-assert_eq "the first blocked transition is notified" "1" "$(queue_count "$BLOCK_TASK" blocked)"
-rm_status_write "$BLOCK_TASK" blocked "still waiting" 2>/dev/null
-poll
-poll
-assert_eq "blocked -> blocked with an unchanged question is silenced" "1" \
-  "$(queue_count "$BLOCK_TASK" blocked)"
-rm_write_blocking_question "$BLOCK_TASK" "SELFTEST-CHANGED-QUESTION" 2>/dev/null
-rm_status_write "$BLOCK_TASK" blocked "different question" 2>/dev/null
-poll
-poll
-assert_eq "a changed blocking question notifies again" "2" \
-  "$(queue_count "$BLOCK_TASK" blocked)"
-assert_contains "the re-notification carries the new question" \
-  "$(jq -rs --arg t "$BLOCK_TASK" 'map(select(.task_id==$t and .status=="blocked"))[1].text' "$RM_NOTIFY_QUEUE")" \
-  "SELFTEST-CHANGED-QUESTION"
-# ===========================================================================
-# 3. Status view
+# 3. Status view: semantic status + herdr liveness, no derived duplication
 # ===========================================================================
 say "3. rm-status.sh view"
 VIEW_OUT=$("$STATUS" view 2>&1)
 assert_eq "rm-status view exits 0" "0" "$?"
 assert_contains "view lists the notification test task" "$VIEW_OUT" "$NOTIF_TASK"
-assert_contains "view shows notification delivery state" "$VIEW_OUT" "NOTIFIED"
-assert_contains "view shows outbound delivery state" "$VIEW_OUT" "OUTBOUND"
-assert_contains "view shows the LAST column (newest status write age)" "$VIEW_OUT" "LAST"
+assert_contains "view shows the semantic status column" "$VIEW_OUT" "STATUS"
+assert_contains "view shows the last write age" "$VIEW_OUT" "LAST"
+assert_contains "view shows the live herdr state" "$VIEW_OUT" "HERDR"
+assert_contains "view shows watches" "$VIEW_OUT" "WATCH"
+assert_contains "view shows delivery facts" "$VIEW_OUT" "DELIVERY"
+assert_not_contains "view no longer duplicates herdr state in a NOTIFIED column" \
+  "$VIEW_OUT" "NOTIFIED"
+assert_contains "view shows herdr done for the finished task" \
+  "$("$STATUS" view 2>&1 | grep -E "^$COVER_TASK ")" "done"
+assert_contains "view names the degraded liveness of a task without a pane" \
+  "$("$STATUS" view --json 2>&1 | jq -r --arg t "$DEGRADED_TASK" 'select(.task_id == $t) | .liveness')" \
+  "degraded: no pane"
 VIEW_JSON=$("$STATUS" view --json 2>&1 | jq -c --arg t "$NOTIF_TASK" 'select(.task_id == $t)')
-assert_contains "view --json is parseable and has notification fields" "$VIEW_JSON" '"pending_notifications"'
+assert_contains "view --json is parseable and has delivery facts" "$VIEW_JSON" '"pending_notifications"'
 assert_contains "view --json exposes the newest status write ts" "$VIEW_JSON" '"last_write_ts"'
-
+assert_contains "view --json exposes the live herdr state" "$VIEW_JSON" '"herdr_state"'
+assert_contains "view --json names the liveness source" "$VIEW_JSON" '"liveness":"herdr"'
 # ===========================================================================
 # 4. Real pi worker (unless --quick)
 # ===========================================================================
@@ -771,6 +797,9 @@ if [ "$QUICK" -eq 1 ]; then
   say "4. Real pi worker — SKIPPED (--quick)"
 else
   say "4. Real pi worker: working -> blocked -> completed, message consumed"
+  # Back to the real herdr for the agent phase: a real worker has a real pane, so
+  # its liveness (and any turn-ended anomaly) comes from the live session.
+  unset RM_HERDR_BIN FAKE_HERDR_STATE
   AGENT_TASK="${SELFTEST_ID}-agent"
   BRIEF=$(cat <<EOF
 You are running an automated self-test of firstmate-rm. Follow these steps
