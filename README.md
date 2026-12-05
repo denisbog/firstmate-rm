@@ -66,7 +66,8 @@ pi -e /path/to/firstmate-rm/.pi/extensions/rm-watch.ts
 | `bin/rm-status.sh` | Read/write status files |
 | `bin/rm-send.sh` | Send a message/key to a worker pane (verified, journaled, loud on failure) |
 | `bin/rm-peek.sh` | Read output from a worker pane |
-| `bin/rm-notify.sh` | Notification poller/queue (status transitions, artefact safety net, watches, acks) |
+| `bin/rm-notify.sh` | Notification poller/queue (semantic transitions, herdr turn-ended/error events, watches, acks) |
+| `bin/rm-agent-state.sh` | Ask herdr for a worker's live agent state (liveness; fails soft) |
 | `bin/rm-answer.sh` | Answer a worker (question-file gate, answer file + pane wake) |
 | `bin/rm-selftest.sh` | End-to-end self-test (delivery + notifications + real worker) |
 | `bin/rm-pr.sh` | Show branch info for completed tasks |
@@ -175,15 +176,18 @@ blocking question, never wrote a status, and slept:
   transition, so one blocking event is one notification. `rm_read_blocking_answer`
   consumes the files and puts the status back to `working`, so the next block is
   a fresh event.
-- **Artefact safety net.** `poll` also tracks a signature (content hash + size +
-  mtime) of `state/workers/<task>.blocking-question`, `.done-report` and
-  `.lastmsg`. A change that no status write covers becomes an
-  `unreported-question` / `unreported-report` / `unreported-message` notification
-  naming the file and its first lines. Signatures are seeded on a task's first
-  poll (files from a previous run never fire), persisted next to the status
-  cursor, and deduplicated per signature; a normal `blocked`/`completed`
-  notification suppresses the matching artefact notice. A change is held for one
-  poll interval before it fires so a question+blocked pair cannot notify twice.
+- **Two sources of truth: liveness vs semantics.** herdr's agent state for the
+  worker's pane (`state/workers/<task>.pane`) is the *only* liveness signal —
+  running, finished its turn, waiting — read with `bin/rm-agent-state.sh`
+  (`herdr agent get`/`list`, injectable via `RM_HERDR_BIN`, fail-soft). Our
+  status record carries only what herdr cannot know: `blocked` (+question),
+  `completed` (+done report), `failed`. Notifications therefore have three
+  kinds: `transition` (blocked/completed/failed, once per revision),
+  `turn-ended` (herdr done/idle while the status is still `working`, deduped on
+  `state_change_seq`, carrying the last message/question/report) and `error`
+  (unreadable status record, a terminal status that herdr contradicts, or
+  degraded liveness named as `degraded: no pane` / `degraded: no herdr`).
+  There are no time-based heuristics: a long turn is simply herdr `working`.
 - **Answering gated on the artefact.** `rm_answer_worker` (and
   `bin/rm-answer.sh` behind it) accepts an answer while
   `state/workers/<task>.blocking-question` exists, even when the status is stale
@@ -194,10 +198,11 @@ blocking question, never wrote a status, and slept:
 Inspect everything with:
 
 ```bash
-bash bin/rm-status.sh view        # table: status/rev, age, notified, watch, outbound
+bash bin/rm-status.sh view        # table: semantic status/rev, last write age, herdr state, watch, delivery
 bash bin/rm-status.sh view --json # machine-readable per task
 bash bin/rm-notify.sh pending     # notifications not yet delivered to the manager
-bash bin/rm-notify.sh debug <id>  # poller cursor, notified + artefact signatures, watch, pending
+bash bin/rm-notify.sh debug <id>  # poller cursor, dedupe keys, herdr state, lock holder, pending
+bash bin/rm-agent-state.sh <id>   # live herdr agent state (liveness) for one task
 ```
 
 ## Self-test
@@ -212,13 +217,15 @@ The self-test uses its own temporary `RM_STATE_OVERRIDE` and its own herdr
 workspace ids (it never touches a running manager or other tasks) and exits
 non-zero on any silent failure. It proves: a message reaches a real pane and the
 foreground process receives Enter; every status transition is queued exactly
-once with previous → new; catch-up/missed-poll/burst writes are not lost; watches
+once with previous → new, while spawned/working writes never notify; catch-up,
+missed-poll and burst writes are not lost; watches (semantic and herdr targets)
 do not return stale results and re-arm; timeouts fire once; pending
-notifications survive restarts; acks deduplicate; a question/report/last message
-written without a status write is surfaced exactly once (and an old artefact at
-the first poll is not); a normal blocked/completed transition is not duplicated
-as an artefact notice; an answer is accepted with a stale status and the answer
-file survives a failed pane wake; and a real spawned pi worker reports
+notifications survive restarts; acks deduplicate; two concurrent polls enqueue
+exactly one notification; a herdr turn-ended event fires once (deduped on
+`state_change_seq`), a completion covers it, a herdr/status contradiction is
+named as an error, and degraded liveness (no pane / no herdr) is named instead
+of silent; an answer is accepted with a stale status and the answer file
+survives a failed pane wake; and a real spawned pi worker reports
 `working → blocked → completed` (the blocked status written by the question tool
 itself) while the manager stand-in receives (and acks) each notification exactly
 once and the worker records the manager's message as consumed.
@@ -237,8 +244,8 @@ once and the worker records the manager's message as consumed.
 | Symptom | Check |
 |---------|-------|
 | Worker does not react to a message | `bin/rm-status.sh view` — `NOT-consumed` means pi has it queued until its current turn ends; `sent:failed`/`undelivered` means herdr rejected it (see the error printed by `rm-send.sh`) |
-| Manager did not notice a completion | `bin/rm-notify.sh pending` and `bin/rm-notify.sh debug <task>`; the queue is durable, so a restart re-delivers unacked entries |
-| Worker wrote a question but the manager was never told | `bin/rm-notify.sh debug <task>` shows the artefact signatures; `poll` now emits `unreported-question` on its own, and `rm_answer_worker` accepts the answer while the question file exists |
+| Manager did not notice a completion | `bin/rm-notify.sh pending` and `bin/rm-notify.sh debug <task>`; the queue is durable, so a restart re-delivers unacked entries. A `turn-ended` notification means the worker finished a turn without writing a status |
+| Worker wrote a question but the manager was never told | the blocked status write is the notification; `bin/rm-notify.sh debug <task>` shows the dedupe keys and the live herdr state, and `rm_answer_worker` accepts the answer while the question file exists |
 | `rm_answer_worker` says the worker is not blocked | It now accepts a `blocking-question` file even with a stale status; if it still refuses, check `state/workers/<task>.blocking-question` and `rm-status.sh view` |
-| Watch seems ignored | `bin/rm-notify.sh watches`; watches are persisted and re-armed, a timeout notification fires once when the deadline passes |
+| Watch seems ignored | `bin/rm-notify.sh watches`; watches are persisted and re-armed (a semantic status or a herdr agent state), a timeout notification fires once when the deadline passes |
 | herdr command errors | `herdr pane --help` — 0.9.5 uses positional arguments; `rm-send.sh`/`rm-peek.sh` support both styles |
