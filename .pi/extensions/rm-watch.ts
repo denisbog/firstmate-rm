@@ -19,10 +19,8 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  writeFileSync,
   appendFileSync,
   readdirSync,
-  renameSync,
 } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -185,7 +183,10 @@ function outboundSummary(taskId: string): string {
 // bin helpers
 // ---------------------------------------------------------------------------
 
-function runBin(script: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
+function runBin(
+  script: string,
+  args: string[],
+): { ok: boolean; code: number | null; stdout: string; stderr: string } {
   const result = spawnSync("bash", [join(rmBin, script), ...args], {
     cwd: rmHome,
     encoding: "utf8",
@@ -193,17 +194,13 @@ function runBin(script: string, args: string[]): { ok: boolean; stdout: string; 
   });
   return {
     ok: result.status === 0,
+    code: result.status,
     stdout: result.stdout?.trim() ?? "",
     stderr: result.stderr?.trim() ?? "",
   };
 }
 
-function atomicWriteFile(path: string, content: string) {
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, content, "utf8");
-  renameSync(tmp, path);
-}
+// bin/rm-answer.sh owns the answer file + pane wake now (see rm_answer_worker).
 
 // ---------------------------------------------------------------------------
 // delivery of queued notifications
@@ -470,6 +467,11 @@ export default function (pi: ExtensionAPI) {
       parts.push(`Manager notifications pending: ${pending.length}`);
       parts.push(`Last message to worker: ${outboundSummary(taskId)}`);
 
+      if (question && status !== "blocked") {
+        parts.push(
+          `\nA blocking question file exists while the status says "${status}" (stale status: a question implies blocked). You can still answer it — rm_answer_worker accepts a question file even when the status is not blocked.`,
+        );
+      }
       if (status === "blocked" && question) {
         parts.push("\nThis worker is blocked and waiting for your answer. Use rm_answer_worker to respond.");
       }
@@ -494,7 +496,7 @@ export default function (pi: ExtensionAPI) {
     promptGuidelines: [
       "First use rm_check_worker to see the worker's blocking question.",
       "Provide a clear, actionable answer. The worker will read the answer file and continue.",
-      "The answer is also delivered to the worker's pane so an idle worker is woken up; the tool reports the delivery result.",
+      "The answer is accepted while a blocking-question file exists, even if the worker's status is stale (not 'blocked'). The answer is written to state/workers/<task>.blocking-answer and also delivered to the worker's pane so an idle worker is woken up; the tool reports the delivery result.",
     ],
     parameters: Type.Object({
       taskId: Type.String({ description: "Task identifier of the blocked worker" }),
@@ -503,38 +505,70 @@ export default function (pi: ExtensionAPI) {
     execute: async (_toolCallId: string, params: any) => {
       const { taskId, answer } = params;
       const status = readStatus(taskId);
-      if (status !== "blocked") {
+      const question = readBlockingQuestion(taskId);
+
+      // Acceptance is gated on the question artefact, not on the status: a
+      // worker that wrote a question but never reported "blocked" (stale
+      // status) is still waiting, and the old status-only gate refused those
+      // answers, forcing a hand-written answer file.
+      if (!question && status !== "blocked") {
         return {
           content: [
             {
               type: "text",
-              text: `Worker "${taskId}" is not blocked (status: ${status}). No answer needed.`,
+              text: `Worker "${taskId}" is not blocked (status: ${status}) and has no blocking question file. No answer needed.`,
             },
           ],
-          details: { taskId, status },
+          details: { taskId, status, questionFile: false },
           isError: true,
         };
       }
-      // 1) Durable answer file (the worker reads it via rm_read_blocking_answer)
-      atomicWriteFile(join(workersDir, `${taskId}.blocking-answer`), `${answer}\n`);
-      // 2) Wake the worker's pane. Without this an idle worker never learns
-      //    that an answer exists (the old code dropped these sends silently).
-      const wake = runBin("rm-send.sh", [
-        taskId,
-        "The manager has answered your blocking question. Call rm_read_blocking_answer now and continue the task.",
-      ]);
-      const delivery = wake.ok
-        ? `Message sent to the worker pane: ${wake.stdout || "ok"}`
-        : `WARNING: answer file written, but the pane message failed: ${wake.stderr || wake.stdout}`;
+
+      // bin/rm-answer.sh writes the answer file (atomically), wakes the pane,
+      // and reports both results; exit 1/2 = refused, 3 = answer written but
+      // the pane wake failed (the answer file still stands).
+      const result = runBin("rm-answer.sh", [taskId, answer]);
+      const output = result.stdout || result.stderr || "(no output)";
+      const accepted = result.code === 0 || result.code === 3;
+      const wakeOk = /wake=ok/.test(result.stdout);
+      const staleNote =
+        status === "blocked" ? "" : `\nNote: the status file said "${status}" but the question file was present — answered anyway.`;
+
+      if (!accepted) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Could not answer worker "${taskId}" (status: ${status}).\n${output}`,
+            },
+          ],
+          details: { taskId, status, accepted: false, code: result.code, output },
+          isError: true,
+        };
+      }
+
       return {
         content: [
           {
             type: "text",
-            text: `Answer sent to worker "${taskId}".\n${delivery}\nThe worker will read it and continue.`,
+            text: `Answer sent to worker "${taskId}".${staleNote}\n${output}\n${
+              wakeOk
+                ? "The worker will read the answer file and continue."
+                : "WARNING: the answer file is written, but the pane wake failed — the worker must poll rm_read_blocking_answer to see it."
+            }`,
           },
         ],
-        details: { taskId, answerSent: true, wakeOk: wake.ok, wakeOutput: wake.stdout, wakeError: wake.stderr },
-        isError: !wake.ok,
+        details: {
+          taskId,
+          status,
+          questionFile: !!question,
+          answerSent: true,
+          wakeOk,
+          accepted: true,
+          code: result.code,
+          output,
+        },
+        isError: !wakeOk,
       };
     },
   });

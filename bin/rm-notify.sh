@@ -10,6 +10,14 @@
 # state/notify/acked.jsonl. Unacked entries survive restarts and are retried, so
 # a missed poll cannot lose a completion.
 #
+# Safety net: poll also tracks a signature over the worker artefacts that matter
+# (state/workers/<task>.blocking-question, .done-report, .lastmsg). A change
+# that no status write covers becomes an `unreported-question` /
+# `unreported-report` / `unreported-message` notification, so a worker that
+# writes a file and never reports status cannot leave the manager uninformed.
+# Artefact signatures are seeded on a task's first poll (old files never fire),
+# persisted with the status cursor, and deduplicated per signature.
+#
 # Usage:
 #   rm-notify.sh poll [--quiet]        Detect new transitions/watches, enqueue them
 #   rm-notify.sh pending [--json]      List notifications not yet acked
@@ -36,7 +44,9 @@ Usage:
   rm-notify.sh watch <task> <status> [timeout-seconds] [--rearm]
   rm-notify.sh watches               List pending watches
   rm-notify.sh clear <task>          Remove notification state for a task
-  rm-notify.sh debug <task>          Dump poller state for a task (JSON)
+  rm-notify.sh debug <task>          Dump poller state + artefact signatures for a task (JSON)
+  rm-notify.sh poll (safety net)     tracks .blocking-question/.done-report/.lastmsg
+                                     signatures and enqueues unreported-* notices
 USAGE
 }
 
@@ -137,6 +147,141 @@ build_text() {  # <task> <prev> <status> <message>
   printf 'Worker "%s" status: %s -> %s\nMessage: %s%s' "$task" "$prev" "$status" "$message" "$extra"
 }
 
+# ---------------------------------------------------------------------------
+# artefact safety net (a file written without a status write)
+#
+# A worker that writes a blocking question, a done report or a last message and
+# never writes a status used to be invisible: the manager only polls the status
+# log. Track a signature over those files (content hash + size + mtime), persist
+# it with the status cursor, and enqueue one notification when a signature
+# changes and no status write covers it. First poll of a task seeds the
+# signatures, so an old question from a previous run never fires.
+# ---------------------------------------------------------------------------
+
+# Artefact table: <name>|<path helper>|<notification kind>|<statuses that cover it>
+ARTEFACT_SPECS=(
+  "question|rm_task_blocking_question_file|unreported-question|blocked"
+  "report|rm_task_done_report_file|unreported-report|completed failed"
+  "message|rm_task_lastmsg_file|unreported-message|completed failed"
+)
+
+# mtime in nanoseconds (falls back to whole seconds when stat has no %N style).
+file_mtime_ns() {  # <file>
+  local ns
+  ns=$(stat -c %.9Y "$1" 2>/dev/null || true)
+  case "$ns" in
+    ''|*[!0-9.]*) ns=$(stat -c %Y "$1" 2>/dev/null || true); ns="${ns:-0}000000000" ;;
+  esac
+  printf '%s' "$ns" | tr -d '.'
+}
+
+# Signature of one artefact: content hash + size + mtime. Empty when absent.
+artefact_sig() {  # <file>
+  local file=$1 hash size mtime
+  [ -f "$file" ] || { printf ''; return 0; }
+  hash=$(sha1sum "$file" 2>/dev/null | cut -c1-16)
+  size=$(stat -c %s "$file" 2>/dev/null || printf '0')
+  mtime=$(file_mtime_ns "$file")
+  printf '%s|%s|%s' "${hash:-nohash}" "$size" "$mtime"
+}
+
+# Read one field of a persisted artefact entry ("" when the entry is absent).
+artefact_field() {  # <state-json> <name> <field>
+  printf '%s' "$1" | jq -r --arg n "$2" --arg f "$3" '(.artefacts[$n][$f]) // ""' 2>/dev/null \
+    || printf ''
+}
+
+# Has this artefact ever been seeded/persisted for the task?
+artefact_seen() {  # <state-json> <name>
+  printf '%s' "$1" | jq -r --arg n "$2" \
+    'if ((.artefacts // {}) | has($n)) then "1" else "0" end' 2>/dev/null || printf '0'
+}
+
+build_artefact_text() {  # <task> <name> <relpath> <status> <head>
+  local task=$1 name=$2 rel=$3 status=$4 headtext=$5 hint=""
+  case "$name" in
+    question)
+      hint=$'\n\nThe worker is probably waiting for an answer: use rm_answer_worker (or rm_check_worker) to read and answer it.' ;;
+    report)
+      hint=$'\n\nThe worker may have finished without reporting completion: use rm_check_worker to read the full report.' ;;
+    *)
+      hint=$'\n\nUse rm_check_worker to read it in full.' ;;
+  esac
+  printf 'Worker "%s" wrote %s without a matching status write (current status: %s).\nUnreported %s: %s\n\nFirst lines:\n%s%s' \
+    "$task" "$rel" "$status" "$name" "$rel" "${headtext:-(empty file)}" "$hint"
+}
+
+# Update the per-artefact cursor for one task. Prints the new artefact JSON.
+process_artefacts() {  # <task> <state-json> <status> <status-sig> <notified-status> <notified-sig>
+  local task=$1 state=$2 status=$3 sig=$4 st_notified_status=$5 st_notified_sig=$6
+  local spec name pathfn kind covering file asig amtime status_mtime out='{}'
+  local a_sig a_notified a_pending a_notified_at seen covered headtext rel
+  status_mtime=$(file_mtime_ns "$(rm_task_status_file "$task")")
+
+  for spec in "${ARTEFACT_SPECS[@]}"; do
+    IFS='|' read -r name pathfn kind covering <<<"$spec"
+    file=$($pathfn "$task")
+    asig=$(artefact_sig "$file")
+    a_notified=$(artefact_field "$state" "$name" notified_sig)
+    a_pending=$(artefact_field "$state" "$name" pending_sig)
+    a_notified_at=$(artefact_field "$state" "$name" notified_at)
+    case "$a_notified_at" in ''|*[!0-9]*) a_notified_at=0 ;; esac
+
+    if [ -z "$asig" ]; then
+      # Nothing on disk: forget any old signature so a later write fires.
+      out=$(printf '%s' "$out" | jq -c --arg n "$name" \
+        '.[$n] = {sig:"", notified_sig:"", pending_sig:"", notified_at:0}')
+      continue
+    fi
+
+    amtime=${asig##*|}
+    # Covered = the artefact is not newer than the current status write, or the
+    # status that covers it has already been delivered to the manager. Both
+    # suppress the duplicate for a normal blocked/completed notification.
+    covered=0
+    if [ "$amtime" -le "$status_mtime" ] 2>/dev/null; then
+      covered=1
+    elif [ "$st_notified_sig" = "$sig" ]; then
+      case " $covering " in
+        *" $st_notified_status "*) covered=1 ;;
+      esac
+    fi
+    # A_sig (previous observation) is unused for decisions, but persisting it
+    # keeps debug output honest about what the last poll actually saw.
+    a_sig=$asig
+
+    seen=$(artefact_seen "$state" "$name")
+    if [ "$seen" = "0" ]; then
+      # First poll for this task: seed silently (old files must not fire).
+      a_notified=$a_sig
+      a_pending=""
+    elif [ "$a_sig" = "$a_notified" ]; then
+      : # already reported (or covered) — nothing to do
+    elif [ "$covered" -eq 1 ]; then
+      a_notified=$a_sig
+      a_pending=""
+    elif [ "$a_sig" = "$a_pending" ]; then
+      # Stable for a full poll interval and still uncovered: it is unreported.
+      rel="state/workers/$(basename "$file")"
+      headtext=$(head -n 5 "$file" 2>/dev/null | sed -e 's/[[:space:]]*$//' || true)
+      enqueue "$task" "$kind" "$status" "$status" "artefact:$name:$a_sig" \
+        "$(build_artefact_text "$task" "$name" "$rel" "$status" "$headtext")" >/dev/null
+      a_notified=$a_sig
+      a_pending=""
+      a_notified_at=$(now_ms)
+    else
+      # Give the status write that usually follows an artefact one poll
+      # interval to land, so a single blocking event cannot notify twice.
+      a_pending=$a_sig
+    fi
+
+    out=$(printf '%s' "$out" | jq -c --arg n "$name" --arg sig "$a_sig" \
+      --arg notified "$a_notified" --arg pending "$a_pending" \
+      --argjson notified_at "$a_notified_at" \
+      '.[$n] = {sig:$sig, notified_sig:$notified, pending_sig:$pending, notified_at:$notified_at}')
+  done
+  printf '%s' "$out"
+}
 # ---------------------------------------------------------------------------
 # transition detection
 # ---------------------------------------------------------------------------
@@ -245,14 +390,22 @@ process_task() {  # <task-id>
     st_last_status="$status"
   fi
 
+  # Artefact safety net: a question/report/last message written without a
+  # status write is surfaced here (after the transitions above, so a status
+  # notification that covers it suppresses the duplicate).
+  local artefacts
+  artefacts=$(process_artefacts "$task" "$state" "$status" "$sig" \
+    "$st_notified_status" "$st_notified_sig")
+
   local new_state
   new_state=$(jq -cn \
     --argjson last_log_seq "$st_last_seq" \
     --arg last_sig "$st_last_sig" --arg last_status "$st_last_status" \
     --arg notified_sig "$st_notified_sig" --arg notified_status "$st_notified_status" \
-    --argjson notified_at "$st_notified_at" \
+    --argjson notified_at "$st_notified_at" --argjson artefacts "$artefacts" \
     '{last_log_seq:$last_log_seq, last_sig:$last_sig, last_status:$last_status,
-      notified_sig:$notified_sig, notified_status:$notified_status, notified_at:$notified_at}')
+      notified_sig:$notified_sig, notified_status:$notified_status, notified_at:$notified_at,
+      artefacts:$artefacts}')
   if [ "$state" != "$new_state" ]; then
     write_task_state "$task" "$new_state"
   fi
@@ -460,6 +613,15 @@ cmd_debug() {
   task_state_json "$task"
   printf 'watch: '
   if [ -s "$(rm_notify_watch_file "$task")" ]; then cat "$(rm_notify_watch_file "$task")"; else printf 'none\n'; fi
+  printf 'artefacts: '
+  task_state_json "$task" | jq -c '.artefacts // {}' 2>/dev/null || printf '{}\n'
+  printf 'artefact signatures (live):\n'
+  local spec name pathfn kind covering file
+  for spec in "${ARTEFACT_SPECS[@]}"; do
+    IFS='|' read -r name pathfn kind covering <<<"$spec"
+    file=$($pathfn "$task")
+    printf '  %-9s %s  (%s)\n' "$name" "$(artefact_sig "$file")" "$file"
+  done
   printf 'pending:\n'
   cmd_pending --json | jq -c --arg t "$task" 'select(.task_id == $t)'
 }

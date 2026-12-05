@@ -9,6 +9,12 @@
 #                 once with previous -> new status, catch-up before the first
 #                 poll works, watches do not return stale results, timeouts and
 #                 re-arm work, and acks remove entries without duplicates
+#   2b. artefact   a question / done report / last message written without a
+#                 status write is surfaced exactly once (unreported-*), a normal
+#                 blocked/completed notification is not duplicated, and an old
+#                 artefact present at the first poll does not fire
+#   2c. answer     rm-answer.sh accepts a question file even when the worker's
+#                 status is stale (non-blocked), and refuses when there is none
 #   3. status     rm-status.sh view reports status / notified / watch / outbound
 #   4. agent      (default) a real spawned pi worker reports working -> blocked
 #                 -> completed, consumes a manager message, and the manager side
@@ -43,7 +49,7 @@ while [ $# -gt 0 ]; do
     --keep) KEEP=1 ;;
     --verbose|-v) VERBOSE=1 ;;
     --help|-h)
-      sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) echo "error: unknown option '$1'" >&2; exit 2 ;;
@@ -118,6 +124,7 @@ PEEK="$SCRIPT_DIR/rm-peek.sh"
 SPAWN="$SCRIPT_DIR/rm-spawn.sh"
 WORKSPACE="$SCRIPT_DIR/rm-herdr-workspace.sh"
 CLEANUP="$SCRIPT_DIR/rm-cleanup.sh"
+ANSWER="$SCRIPT_DIR/rm-answer.sh"
 
 # --- queue helpers ----------------------------------------------------------
 queue_count() {  # [task] [status]
@@ -130,6 +137,13 @@ queue_count() {  # [task] [status]
     jq -s --arg t "$task" --arg s "$status" \
       'map(select(.task_id == $t and .status == $s)) | length' "$file"
   fi
+}
+
+artefact_count() {  # <task> <kind>
+  local task=$1 kind=$2 file="$RM_NOTIFY_QUEUE"
+  [ -s "$file" ] || { printf '0'; return 0; }
+  jq -s --arg t "$task" --arg k "$kind" \
+    'map(select(.task_id == $t and .kind == $k)) | length' "$file"
 }
 
 pending_count() {  # [task]
@@ -449,6 +463,98 @@ RETRY_ID=$("$NOTIFY" pending --json | jq -r --arg t "$RETRY_TASK" 'select(.task_
 assert_eq "ack clears the retried notification" "0" "$(pending_count "$RETRY_TASK")"
 
 # ===========================================================================
+# 2b. Artefact safety net: a file written without a status write
+# ===========================================================================
+say "2b. Artefact safety net (question / report / last message without a status)"
+
+ARTEFACT_TASK="${SELFTEST_ID}-artefact"
+rm_status_write "$ARTEFACT_TASK" working "step 1" 2>/dev/null
+poll   # seed the task's cursor and artefact signatures
+rm_write_blocking_question "$ARTEFACT_TASK" "SELFTEST-UNREPORTED-QUESTION"
+poll   # first sighting: pending observation only
+assert_eq "an unreported question does not fire on the poll that first sees it" "0" \
+  "$(artefact_count "$ARTEFACT_TASK" unreported-question)"
+poll   # stable for one interval and still uncovered -> notify
+assert_eq "a question written without a status write is notified" "1" \
+  "$(artefact_count "$ARTEFACT_TASK" unreported-question)"
+assert_contains "the artefact notification names the task and the file" \
+  "$(jq -rs --arg t "$ARTEFACT_TASK" 'map(select(.task_id==$t and .kind=="unreported-question"))[0].text' "$RM_NOTIFY_QUEUE" 2>/dev/null || true)" \
+  "state/workers/$ARTEFACT_TASK.blocking-question"
+assert_contains "the artefact notification carries the first lines of the file" \
+  "$(jq -rs --arg t "$ARTEFACT_TASK" 'map(select(.task_id==$t and .kind=="unreported-question"))[0].text' "$RM_NOTIFY_QUEUE" 2>/dev/null || true)" \
+  "SELFTEST-UNREPORTED-QUESTION"
+poll
+poll
+assert_eq "the artefact notification is not duplicated by repeated polls" "1" \
+  "$(artefact_count "$ARTEFACT_TASK" unreported-question)"
+assert_contains "debug prints the artefact signature" \
+  "$("$NOTIFY" debug "$ARTEFACT_TASK" 2>&1)" "artefact signatures"
+
+# A worker that writes a report/message and then reports completion must not be
+# notified twice: the completion notification already carries them.
+rm_write_last_message "$ARTEFACT_TASK" "selftest: covered message" 2>/dev/null
+rm_write_done_report "$ARTEFACT_TASK" "selftest: covered report" 2>/dev/null
+rm_status_write "$ARTEFACT_TASK" completed "finished" 2>/dev/null
+poll
+poll
+assert_eq "a done report covered by a completion is not notified as an artefact" "0" \
+  "$(artefact_count "$ARTEFACT_TASK" unreported-report)"
+assert_eq "a last message covered by a completion is not notified as an artefact" "0" \
+  "$(artefact_count "$ARTEFACT_TASK" unreported-message)"
+
+# A done report written while the worker is still "working" is a protocol error
+# and must reach the manager anyway.
+REPORT_TASK="${SELFTEST_ID}-report"
+rm_status_write "$REPORT_TASK" working "busy" 2>/dev/null
+poll
+rm_write_done_report "$REPORT_TASK" "SELFTEST-ORPHAN-REPORT" 2>/dev/null
+poll
+poll
+assert_eq "a done report written while working is notified as an artefact" "1" \
+  "$(artefact_count "$REPORT_TASK" unreported-report)"
+assert_contains "the artefact notification includes the report text" \
+  "$(jq -rs --arg t "$REPORT_TASK" 'map(select(.task_id==$t and .kind=="unreported-report"))[0].text' "$RM_NOTIFY_QUEUE" 2>/dev/null || true)" \
+  "SELFTEST-ORPHAN-REPORT"
+
+# Old artefacts present at the first poll (manager restart / previous run) must
+# not fire: the signature is seeded on first sight.
+OLDART_TASK="${SELFTEST_ID}-oldartefact"
+rm_status_write "$OLDART_TASK" working "old run" 2>/dev/null
+rm_write_blocking_question "$OLDART_TASK" "SELFTEST-OLD-QUESTION" 2>/dev/null
+poll
+poll
+poll
+assert_eq "an old artefact present at the first poll does not fire" "0" \
+  "$(artefact_count "$OLDART_TASK" unreported-question)"
+
+# ===========================================================================
+# 2c. Answering a worker whose status is stale (question file gate)
+# ===========================================================================
+say "2c. Answer a worker with a stale (non-blocked) status"
+ANS_TASK="${SELFTEST_ID}-answer"
+rm_status_write "$ANS_TASK" working "never reported blocked" 2>/dev/null
+rm_write_blocking_question "$ANS_TASK" "SELFTEST-STALE-QUESTION" 2>/dev/null
+ANS_OUT=$("$ANSWER" "$ANS_TASK" "SELFTEST-STALE-ANSWER" 2>&1)
+ANS_RC=$?
+# No herdr workspace in the isolated self-test state, so the pane wake fails and
+# the script must still have written the answer file (exit code 3).
+assert_eq "rm-answer accepts a question with a stale status" "3" "$ANS_RC"
+assert_contains "rm-answer reports the question-file gate" "$ANS_OUT" "gated=question"
+assert_contains "rm-answer reports the failed pane wake instead of swallowing it" "$ANS_OUT" "wake=failed"
+assert_contains "rm-answer writes the answer file" \
+  "$(cat "$RM_STATE_OVERRIDE/workers/$ANS_TASK.blocking-answer" 2>/dev/null || true)" \
+  "SELFTEST-STALE-ANSWER"
+assert_contains "rm-answer records the answer event in the status file" \
+  "$(rm_status_field "$ANS_TASK" event 2>/dev/null || true)" "answer_provided"
+
+REFUSE_TASK="${SELFTEST_ID}-refuse"
+rm_status_write "$REFUSE_TASK" working "no question at all" 2>/dev/null
+"$ANSWER" "$REFUSE_TASK" "must not be accepted" >/dev/null 2>&1
+assert_eq "rm-answer refuses when there is no question and the status is not blocked" "1" "$?"
+assert_eq "a refused answer writes no answer file" "0" \
+  "$([ -f "$RM_STATE_OVERRIDE/workers/$REFUSE_TASK.blocking-answer" ] && echo 1 || echo 0)"
+
+# ===========================================================================
 # 3. Status view
 # ===========================================================================
 say "3. rm-status.sh view"
@@ -475,14 +581,15 @@ files. Do not run bash commands except \`sleep\` as instructed below.
 
 1. Call rm_report_status with status "working" and message "selftest: step 1".
 2. Call rm_write_blocking_question with question "SELFTEST-QUESTION".
-3. Call rm_report_status with status "blocked" and message "selftest: waiting for answer".
-4. Call rm_read_blocking_answer. If it says no answer is available yet, run
+   Do NOT call rm_report_status with status "blocked" — writing the question must
+   report blocked by itself. Verify the tool result says the manager was notified.
+3. Call rm_read_blocking_answer. If it says no answer is available yet, run
    \`sleep 3\` with the bash tool and call rm_read_blocking_answer again.
    Repeat for up to 60 attempts until it returns an answer containing
    "SELFTEST-ANSWER".
-5. Call rm_write_last_message with message "selftest: completed".
-6. Call rm_write_done_report with report "selftest: done report".
-7. Call rm_report_status with status "completed" and message "selftest: complete".
+4. Call rm_write_last_message with message "selftest: completed".
+5. Call rm_write_done_report with report "selftest: done report".
+6. Call rm_report_status with status "completed" and message "selftest: complete".
 Then stop.
 EOF
 )
@@ -517,6 +624,9 @@ EOF
     assert_contains "worker wrote its blocking question" \
       "$(rm_read_blocking_question "$AGENT_TASK" 2>/dev/null || true)" "SELFTEST-QUESTION"
 
+    assert_contains "the blocking question reported the blocked status itself" \
+      "$(rm_status_field "$AGENT_TASK" message 2>/dev/null || true)" \
+      "question written to"
     # Answer like the manager does: durable answer file + pane message.
     rm_write_blocking_answer "$AGENT_TASK" "SELFTEST-ANSWER: go ahead and finish." 2>/dev/null
     SEND_AGENT_OUT=$("$SEND" "$AGENT_TASK" "The manager answered your blocking question. Call rm_read_blocking_answer now and continue." 2>&1)
