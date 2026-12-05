@@ -317,6 +317,12 @@ check_agent_state() {  # <task> <status> <rev> <ts>
   arev=$(rm_agent_field "$pane" revision)
   aseq=$(rm_agent_field "$pane" state_change_seq)
   acseq=$(rm_agent_field "$pane" completion_seq)
+  # Numeric fields must be valid JSON numbers: a missing herdr field would reach
+  # jq's --argjson with a blank value, abort the state write, and make this
+  # check fire on every poll (observed as an error-notification storm).
+  case "$arev"  in ''|*[!0-9]*) arev=0  ;; esac
+  case "$aseq"  in ''|*[!0-9]*) aseq=0  ;; esac
+  case "$acseq" in ''|*[!0-9]*) acseq=0 ;; esac
   key="$astate:$arev:$aseq"
   # One notification per herdr event (persisted across restarts).
   if [ -n "$st_agent_key" ] && [ "$st_agent_key" = "$key" ]; then
