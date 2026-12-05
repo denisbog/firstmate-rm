@@ -739,6 +739,13 @@ assert_contains "the herdr watch text names the agent state" \
 assert_eq "the fired herdr watch is removed" "0" \
   "$([ -f "$RM_NOTIFY_DIR/watches/$HWATCH_TASK.json" ] && echo 1 || echo 0)"
 
+# Observability: debug shows the dedupe state, the live herdr state, the lock and
+# the grace knob, so an operator can explain any notification without guessing.
+DEBUG_OUT=$("$NOTIFY" debug "$HWATCH_TASK" 2>&1)
+assert_contains "debug shows the live herdr state" "$DEBUG_OUT" '"agent_status":"done"'
+assert_contains "debug shows the poll lock state" "$DEBUG_OUT" "lock: "
+assert_contains "debug shows the grace knob" "$DEBUG_OUT" "RM_AGENT_STATE_GRACE_SECS="
+
 # ===========================================================================
 # 2c. Answering a worker whose status is stale (question file gate)
 # ===========================================================================
