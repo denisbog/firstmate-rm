@@ -548,10 +548,28 @@ process_watch() {  # <watch-file>
     printf '%s' "$state" | jq -r '[
       (.task_id // ""), (.target // ""), (.timeout_ms // 300000), (.created_at // 0),
       ((.rearm // false) | tostring), ((.done // false) | tostring), (.timed_out_at // 0),
-      (.last_notified_sig // ""), (.last_notified_at // 0)
+      # empty strings collapse in a tab-separated `read` (IFS treats tab as
+      # whitespace), so encode them as a sentinel and decode after the read.
+      ((.last_notified_sig // "") | if . == "" then "-" else . end),
+      ((.last_notified_at // 0) | if type == "number" then . else (tonumber? // 0) end)
     ] | @tsv'
   ) || true
   if [ "$done" = "true" ]; then return 0; fi
+  # decode the sentinel and normalise numerics (a missing/blank field must never
+  # reach jq's --argjson, which aborts the whole poll)
+  [ "$last_notified_sig" = "-" ] && last_notified_sig=""
+  case "${last_notified_at:-}" in
+    ''|*[!0-9]*) last_notified_at=0 ;;
+  esac
+  case "${timed_out_at:-}" in
+    ''|*[!0-9]*) timed_out_at=0 ;;
+  esac
+  case "${created_at:-}" in
+    ''|*[!0-9]*) created_at=0 ;;
+  esac
+  case "${timeout_ms:-}" in
+    ''|*[!0-9]*) timeout_ms=300000 ;;
+  esac
   [ -n "$task" ] || return 0
   if [ ! -f "$(rm_task_status_file "$task")" ]; then
     rm_log "notify: dropping watch for unknown task '$task'"
@@ -639,9 +657,10 @@ process_watch() {  # <watch-file>
     '{task_id:$task, target:$target, timeout_ms:$timeout_ms, created_at:$created_at,
       rearm:$rearm, done:$done, timed_out_at:$timed_out_at,
       last_notified_sig:$last_notified_sig, last_notified_at:$last_notified_at}' > "$tmp" \
-    && mv -f "$tmp" "$wf"
+    && mv -f "$tmp" "$wf" && return 0
+  rm -f "$tmp"
+  return 1
 }
-
 # ---------------------------------------------------------------------------
 # commands
 # ---------------------------------------------------------------------------
