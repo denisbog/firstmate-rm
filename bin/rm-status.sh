@@ -116,16 +116,29 @@ cmd_view() {
   [ -s "$RM_NOTIFY_ACKS" ] && acked_map=$(jq -s 'map({key: .id, value: true}) | from_entries' "$RM_NOTIFY_ACKS" 2>/dev/null || printf '{}')
 
   if [ "$json" -eq 0 ]; then
-    printf '%-22s %-10s %-4s %-5s %-30s %-18s %s\n' TASK STATUS REV AGE NOTIFIED WATCH OUTBOUND
+    printf '%-22s %-10s %-4s %-5s %-6s %-30s %-18s %s\n' TASK STATUS REV AGE LAST NOTIFIED WATCH OUTBOUND
   fi
 
   while IFS= read -r task; do
     [ -n "$task" ] || continue
     local status message ts rev state notified_sig notified_status notified_at watch pending outbound inbound
+    local log_file last_ts
     status=$(rm_status_field "$task" status 2>/dev/null || printf 'unknown')
     message=$(rm_status_field "$task" message 2>/dev/null || printf '')
     ts=$(rm_status_field "$task" ts 2>/dev/null || printf '0')
     rev=$(rm_status_field "$task" rev 2>/dev/null || printf '0')
+    # LAST: age of the newest status write (the status-log entry that the poller
+    # and the long-turn watchdog use), so a stall is visible without debug.
+    last_ts=$ts
+    log_file=$(rm_task_statuslog_file "$task")
+    if [ -s "$log_file" ]; then
+      local logged_ts
+      logged_ts=$(tail -n 1 "$log_file" 2>/dev/null | jq -r '.ts // empty' 2>/dev/null || true)
+      case "$logged_ts" in
+        ''|*[!0-9]*) : ;;
+        *) last_ts=$logged_ts ;;
+      esac
+    fi
     state=$(rm_notify_task_state_file "$task")
     notified_status=""; notified_at=0; notified_sig=""
     if [ -s "$state" ]; then
@@ -151,11 +164,13 @@ cmd_view() {
 
     if [ "$json" -eq 1 ]; then
       jq -cn --arg task "$task" --arg status "$status" --arg message "$message" \
+        --argjson last_write_ts "$last_ts" \
         --argjson ts "${ts:-0}" --argjson rev "${rev:-0}" \
         --arg notified_status "$notified_status" --argjson notified_at "${notified_at:-0}" \
         --argjson pending "$pending" --arg watch "$watch" --arg outbound "$outbound" \
         --arg inbound "$inbound" \
         '{task_id:$task, status:$status, message:$message, ts:$ts, rev:$rev,
+          last_write_ts:$last_write_ts,
           notified_status:(if $notified_status == "" then null else $notified_status end),
           notified_at:$notified_at, pending_notifications:$pending,
           watch:(if $watch == "-" then null else $watch end),
@@ -168,8 +183,9 @@ cmd_view() {
         notified_str="-"
       fi
       [ "$pending" -gt 0 ] && notified_str="$notified_str pending=$pending"
-      printf '%-22s %-10s %-4s %-5s %-30s %-18s %s\n' \
-        "$task" "$status" "$rev" "$(rm_view_age "$ts")" "$notified_str" "$watch" "$outbound"
+      printf '%-22s %-10s %-4s %-5s %-6s %-30s %-18s %s\n' \
+        "$task" "$status" "$rev" "$(rm_view_age "$ts")" "$(rm_view_age "$last_ts")" \
+        "$notified_str" "$watch" "$outbound"
     fi
   done <<<"$tasks"
 
