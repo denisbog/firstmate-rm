@@ -11,11 +11,20 @@
 #                 re-arm work, and acks remove entries without duplicates
 #   2b. artefact   a question / done report / last message written without a
 #                 status write is surfaced exactly once (unreported-*), a normal
-#                 blocked/completed notification is not duplicated, and an old
-#                 artefact present at the first poll does not fire
+#                 blocked/completed notification is not duplicated, an old
+#                 artefact present at the first poll does not fire, and the two
+#                 benign write races (spawn boilerplate last message, answer echo,
+#                 status-then-artefact within RM_ARTEFACT_GRACE_SECS) stay silent
 #   2c. answer     rm-answer.sh accepts a question file even when the worker's
 #                 status is stale (non-blocked), and refuses when there is none
-#   3. status     rm-status.sh view reports status / notified / watch / outbound
+#   2d. progress   working -> working messages notify as `progress` once per
+#                 RM_PROGRESS_NOTIFY_SECS and never twice for the same message;
+#                 the long-turn watchdog fires once per idle period, re-arms after
+#                 a new write and ignores non-working tasks; concurrent polls
+#                 enqueue exactly one notification; blocked -> blocked with an
+#                 unchanged question is silent while a changed question notifies
+#   3. status     rm-status.sh view reports status / last write / notified /
+#                 watch / outbound
 #   4. agent      (default) a real spawned pi worker reports working -> blocked
 #                 -> completed, consumes a manager message, and the manager side
 #                 records each notification exactly once
@@ -146,6 +155,17 @@ artefact_count() {  # <task> <kind>
     'map(select(.task_id == $t and .kind == $k)) | length' "$file"
 }
 
+# Count / read notifications of one kind for one task.
+kind_count() {  # <task> <kind>
+  artefact_count "$@"
+}
+
+kind_text() {  # <task> <kind> -> text of the first matching notification
+  local task=$1 kind=$2 file="$RM_NOTIFY_QUEUE"
+  [ -s "$file" ] || { printf ''; return 0; }
+  jq -rs --arg t "$task" --arg k "$kind" \
+    'map(select(.task_id == $t and .kind == $k)) | (.[0].text // "")' "$file" 2>/dev/null || printf ''
+}
 pending_count() {  # [task]
   local task=${1:-}
   if [ -z "$task" ]; then
@@ -156,6 +176,15 @@ pending_count() {  # [task]
 }
 
 poll() { vrun "$NOTIFY" poll --quiet; }
+
+# Poll with environment overrides, e.g. poll_with RM_PROGRESS_NOTIFY_SECS=1
+poll_with() {
+  if [ "$VERBOSE" -eq 1 ]; then
+    env "$@" "$NOTIFY" poll --quiet
+  else
+    env "$@" "$NOTIFY" poll --quiet >/dev/null 2>&1
+  fi
+}
 
 # Emulate the manager extension's delivery loop: poll, then ack every pending
 # notification (the extension acks after pi.sendUserMessage resolves).
@@ -527,6 +556,61 @@ poll
 assert_eq "an old artefact present at the first poll does not fire" "0" \
   "$(artefact_count "$OLDART_TASK" unreported-question)"
 
+# Spawn sequence: the worker extension writes a 'working' status and then the
+# boilerplate last message ("Worker agent started and ready."). It races the
+# manager's poll, so the artefact net used to fire 'unreported-message' for a
+# perfectly normal spawn. The boilerplate is ignored outright.
+SPAWNSEQ_TASK="${SELFTEST_ID}-spawnseq"
+rm_status_write "$SPAWNSEQ_TASK" spawned "Worker agent launched" 2>/dev/null
+rm_status_write "$SPAWNSEQ_TASK" working "Worker deployed" 2>/dev/null
+poll   # the manager sees the spawn transition before the boilerplate lands
+SPAWNSEQ_BASE=$(queue_count "$SPAWNSEQ_TASK")
+printf 'Worker agent started and ready.\n' \
+  > "$RM_STATE_OVERRIDE/workers/$SPAWNSEQ_TASK.lastmsg"
+rm_status_write "$SPAWNSEQ_TASK" working "Worker pi agent started" 2>/dev/null
+poll
+poll
+poll
+assert_eq "the spawn boilerplate is not an unreported completion" "0" \
+  "$(artefact_count "$SPAWNSEQ_TASK" unreported-message)"
+assert_eq "the spawn sequence adds no notification (no progress ping either)" \
+  "$SPAWNSEQ_BASE" "$(queue_count "$SPAWNSEQ_TASK")"
+
+# Answer echo: rm_read_blocking_answer writes the answer into .lastmsg before it
+# switches the status back to 'working'; a poll landing in between must not fire.
+ECHO_TASK="${SELFTEST_ID}-echo"
+rm_status_write "$ECHO_TASK" working "waiting for an answer" 2>/dev/null
+poll
+printf 'Received answer from main agent: SELFTEST-ANSWER-ECHO\n' \
+  > "$RM_STATE_OVERRIDE/workers/$ECHO_TASK.lastmsg"
+poll
+poll
+poll
+assert_eq "the answer echo in .lastmsg is not an unreported message" "0" \
+  "$(artefact_count "$ECHO_TASK" unreported-message)"
+
+# Ordering race: the covering status write lands just before the artefact (the
+# worker tools write status then the file). The grace window covers it.
+RACE_TASK="${SELFTEST_ID}-race"
+rm_status_write "$RACE_TASK" working "busy" 2>/dev/null
+poll
+rm_status_write "$RACE_TASK" completed "done" 2>/dev/null
+printf 'selftest: late last message\n' \
+  > "$RM_STATE_OVERRIDE/workers/$RACE_TASK.lastmsg"
+poll
+poll
+assert_eq "an artefact inside the grace window of its covering status is covered" "0" \
+  "$(artefact_count "$RACE_TASK" unreported-message)"
+assert_eq "the covering completion is still notified once" "1" \
+  "$(queue_count "$RACE_TASK" completed)"
+
+# The grace window is an env knob and shows up in the debug output, so an
+# operator can see (and widen/narrow) the window an artefact was judged against.
+assert_contains "debug prints the artefact grace window" \
+  "$(RM_ARTEFACT_GRACE_SECS=2 "$NOTIFY" debug "$RACE_TASK" 2>&1)" "artefact-grace=2s"
+assert_contains "debug prints the progress and long-turn knobs" \
+  "$(RM_PROGRESS_NOTIFY_SECS=7 RM_LONG_TURN_SECS=8 "$NOTIFY" debug "$RACE_TASK" 2>&1)" \
+  "progress=7s (RM_PROGRESS_NOTIFY_SECS) long-turn=8s (RM_LONG_TURN_SECS)"
 # ===========================================================================
 # 2c. Answering a worker whose status is stale (question file gate)
 # ===========================================================================
@@ -555,6 +639,118 @@ assert_eq "a refused answer writes no answer file" "0" \
   "$([ -f "$RM_STATE_OVERRIDE/workers/$REFUSE_TASK.blocking-answer" ] && echo 1 || echo 0)"
 
 # ===========================================================================
+# 2d. Progress, long-turn watchdog and duplicate suppression
+# ===========================================================================
+say "2d. Progress throttling, long-turn watchdog, duplicate suppression"
+
+# Progress: a working -> working write with a new message notifies once, then
+# throttles inside RM_PROGRESS_NOTIFY_SECS; the same message is never re-sent.
+PROG_TASK="${SELFTEST_ID}-progress"
+rm_status_write "$PROG_TASK" spawned "launched" 2>/dev/null
+rm_status_write "$PROG_TASK" working "step 1" 2>/dev/null
+poll
+assert_eq "the spawn transition is notified before progress starts" "1" \
+  "$(queue_count "$PROG_TASK" working)"
+sleep 2.2
+rm_status_write "$PROG_TASK" working "step 2" 2>/dev/null
+poll_with RM_PROGRESS_NOTIFY_SECS=2
+assert_eq "a working -> working write with a new message is a progress notification" "1" \
+  "$(kind_count "$PROG_TASK" progress)"
+assert_contains "the progress text leads with the task and the revision" \
+  "$(kind_text "$PROG_TASK" progress)" "Worker \"$PROG_TASK\" progress (rev 3, "
+rm_status_write "$PROG_TASK" working "step 3 too soon" 2>/dev/null
+poll_with RM_PROGRESS_NOTIFY_SECS=2
+assert_eq "a second progress write inside the window is throttled" "1" \
+  "$(kind_count "$PROG_TASK" progress)"
+sleep 2.2
+rm_status_write "$PROG_TASK" working "step 4" 2>/dev/null
+poll_with RM_PROGRESS_NOTIFY_SECS=2
+assert_eq "progress resumes after the window" "2" "$(kind_count "$PROG_TASK" progress)"
+sleep 2.2
+rm_status_write "$PROG_TASK" working "step 4" 2>/dev/null
+poll_with RM_PROGRESS_NOTIFY_SECS=2
+assert_eq "the same progress message is never notified twice" "2" \
+  "$(kind_count "$PROG_TASK" progress)"
+assert_eq "progress never counts as a status transition" "1" \
+  "$(jq -rs --arg t "$PROG_TASK" 'map(select(.task_id==$t and .kind=="transition" and .status=="working")) | length' "$RM_NOTIFY_QUEUE")"
+
+# RM_PROGRESS_NOTIFY_SECS=0 disables progress notifications entirely.
+PROGOFF_TASK="${SELFTEST_ID}-progressoff"
+rm_status_write "$PROGOFF_TASK" working "a" 2>/dev/null
+poll_with RM_PROGRESS_NOTIFY_SECS=0
+sleep 1.1
+rm_status_write "$PROGOFF_TASK" working "b" 2>/dev/null
+poll_with RM_PROGRESS_NOTIFY_SECS=0
+assert_eq "RM_PROGRESS_NOTIFY_SECS=0 disables progress notifications" "0" \
+  "$(kind_count "$PROGOFF_TASK" progress)"
+
+# Long-turn: a working task with no new status write fires one watchdog
+# notification per idle period and re-arms when a newer entry lands.
+LONG_TASK="${SELFTEST_ID}-longturn"
+rm_status_write "$LONG_TASK" working "working on something" 2>/dev/null
+poll
+rm_status_write "$LONG_TASK" working "working on something" 2>/dev/null
+poll_with RM_LONG_TURN_SECS=2 RM_PROGRESS_NOTIFY_SECS=0
+assert_eq "a fresh working status does not fire the long-turn watchdog" "0" \
+  "$(kind_count "$LONG_TASK" long-turn)"
+sleep 2.2
+poll_with RM_LONG_TURN_SECS=2 RM_PROGRESS_NOTIFY_SECS=0
+poll_with RM_LONG_TURN_SECS=2 RM_PROGRESS_NOTIFY_SECS=0
+assert_eq "an idle working task fires one long-turn watchdog" "1" \
+  "$(kind_count "$LONG_TASK" long-turn)"
+assert_contains "the long-turn text carries the message and the age" \
+  "$(kind_text "$LONG_TASK" long-turn)" "Last message: working on something"
+rm_status_write "$LONG_TASK" working "made progress" 2>/dev/null
+poll_with RM_LONG_TURN_SECS=2 RM_PROGRESS_NOTIFY_SECS=0
+assert_eq "a new status write re-arms without firing immediately" "1" \
+  "$(kind_count "$LONG_TASK" long-turn)"
+sleep 2.2
+poll_with RM_LONG_TURN_SECS=2 RM_PROGRESS_NOTIFY_SECS=0
+assert_eq "the watchdog fires again for the next idle period" "2" \
+  "$(kind_count "$LONG_TASK" long-turn)"
+
+# The watchdog must not fire for a task that is not working.
+IDLE_TASK="${SELFTEST_ID}-notworking"
+rm_status_write "$IDLE_TASK" completed "finished" 2>/dev/null
+poll
+sleep 1.2
+poll_with RM_LONG_TURN_SECS=1 RM_PROGRESS_NOTIFY_SECS=0
+assert_eq "the long-turn watchdog ignores non-working tasks" "0" \
+  "$(kind_count "$IDLE_TASK" long-turn)"
+
+# Two concurrent polls must enqueue exactly one notification (flock).
+CONC_TASK="${SELFTEST_ID}-concurrent"
+rm_status_write "$CONC_TASK" working "concurrent write" 2>/dev/null
+"$NOTIFY" poll --quiet >/dev/null 2>&1 &
+"$NOTIFY" poll --quiet >/dev/null 2>&1 &
+wait
+assert_eq "two concurrent polls enqueue exactly one notification" "1" \
+  "$(queue_count "$CONC_TASK" working)"
+
+# blocked -> blocked with an unchanged question is silenced; a changed question
+# notifies again.
+BLOCK_TASK="${SELFTEST_ID}-blockrepeat"
+rm_status_write "$BLOCK_TASK" working "busy" 2>/dev/null
+poll
+rm_write_blocking_question "$BLOCK_TASK" "SELFTEST-SAME-QUESTION" 2>/dev/null
+rm_status_write "$BLOCK_TASK" blocked "waiting for an answer" 2>/dev/null
+poll
+assert_eq "the first blocked transition is notified" "1" "$(queue_count "$BLOCK_TASK" blocked)"
+rm_status_write "$BLOCK_TASK" blocked "still waiting" 2>/dev/null
+poll
+poll
+assert_eq "blocked -> blocked with an unchanged question is silenced" "1" \
+  "$(queue_count "$BLOCK_TASK" blocked)"
+rm_write_blocking_question "$BLOCK_TASK" "SELFTEST-CHANGED-QUESTION" 2>/dev/null
+rm_status_write "$BLOCK_TASK" blocked "different question" 2>/dev/null
+poll
+poll
+assert_eq "a changed blocking question notifies again" "2" \
+  "$(queue_count "$BLOCK_TASK" blocked)"
+assert_contains "the re-notification carries the new question" \
+  "$(jq -rs --arg t "$BLOCK_TASK" 'map(select(.task_id==$t and .status=="blocked"))[1].text' "$RM_NOTIFY_QUEUE")" \
+  "SELFTEST-CHANGED-QUESTION"
+# ===========================================================================
 # 3. Status view
 # ===========================================================================
 say "3. rm-status.sh view"
@@ -563,8 +759,10 @@ assert_eq "rm-status view exits 0" "0" "$?"
 assert_contains "view lists the notification test task" "$VIEW_OUT" "$NOTIF_TASK"
 assert_contains "view shows notification delivery state" "$VIEW_OUT" "NOTIFIED"
 assert_contains "view shows outbound delivery state" "$VIEW_OUT" "OUTBOUND"
+assert_contains "view shows the LAST column (newest status write age)" "$VIEW_OUT" "LAST"
 VIEW_JSON=$("$STATUS" view --json 2>&1 | jq -c --arg t "$NOTIF_TASK" 'select(.task_id == $t)')
 assert_contains "view --json is parseable and has notification fields" "$VIEW_JSON" '"pending_notifications"'
+assert_contains "view --json exposes the newest status write ts" "$VIEW_JSON" '"last_write_ts"'
 
 # ===========================================================================
 # 4. Real pi worker (unless --quick)
