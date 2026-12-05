@@ -175,4 +175,20 @@ case "$STATUS" in
       "$TASK_ID" "$PANE_ID" "$MSG_ID" "$DELIVERED_VIA" "$TASK_ID"
     ;;
 esac
+
+# A message revives a worker that had reported a terminal semantic status, so
+# the status record must stop saying completed/blocked/failed: otherwise herdr
+# running while the status still says "completed" looks like a contradiction and
+# fires an anomaly notification for a transition the manager itself caused.
+# Working writes are not notifications, and the worker's next report overrides.
+STATUS_FILE=$(rm_task_status_file "$TASK_ID" 2>/dev/null || true)
+if [ -n "$STATUS_FILE" ] && [ -f "$STATUS_FILE" ]; then
+  SEM_STATUS=$(rm_status_field "$TASK_ID" status 2>/dev/null || true)
+  case "$SEM_STATUS" in
+    completed|blocked|failed)
+      rm_status_write "$TASK_ID" working \
+        "Manager sent a message; resuming (was $SEM_STATUS)." >/dev/null 2>&1 || true
+      ;;
+  esac
+fi
 exit 0
