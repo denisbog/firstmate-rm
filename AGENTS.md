@@ -160,13 +160,13 @@ This destroys the herdr workspace, removes status files, and prunes the worktree
 
 | Script | Purpose |
 |--------|---------|
-| `bash bin/rm-status.sh view [--json]` | Per-task status/rev, age, notified state, pending notifications, watch, outbound delivery/consumption |
+| `bash bin/rm-status.sh view [--json]` | Per-task status/rev, age, **last write age**, notified state, pending notifications, watch, outbound delivery/consumption |
 | `bash bin/rm-send.sh <task-id> "<text>"` | Message a worker pane; verified, journaled, exits non-zero on failure |
 | `bash bin/rm-send.sh <task-id> --key Escape` | Send a key (Enter, Escape, C-c) |
 | `bash bin/rm-peek.sh <task-id> [lines]` | Read the worker pane |
 | `bash bin/rm-answer.sh <task-id> "<answer>"` | Write the answer file and wake the worker; gated on the question file (exit 3 = answer written, wake failed) |
 | `bash bin/rm-notify.sh pending` | Notifications not yet delivered to you |
-| `bash bin/rm-notify.sh debug <task-id>` | Poller cursor, notified signature, artefact signatures, watch, pending queue entries |
+| `bash bin/rm-notify.sh debug <task-id>` | Poller cursor, notified signature, progress/long-turn/blocked state, artefact signatures, lock holder, active env knobs, watch, pending queue entries |
 | `bash bin/rm-selftest.sh [--quick]` | End-to-end self-test of delivery + notifications (+ real worker) |
 
 ### Notification & delivery model
@@ -185,7 +185,33 @@ This destroys the herdr workspace, removes status files, and prunes the worktree
   task's first poll (old files from a previous run never fire), persisted in
   `state/notify/tasks/<task>.json` (`rm-notify.sh debug <task>` prints them), and
   deduplicated per signature. A normal `blocked`/`completed` transition
-  suppresses the matching artefact notification.
+  suppresses the matching artefact notification. Two benign writes are never
+  reported: the spawn boilerplate `.lastmsg` (`Worker agent started and ready.`)
+  and the answer echo `.lastmsg` (`Received answer from main agent: ...`). An
+  artefact that lands within `RM_ARTEFACT_GRACE_SECS` (default 5) of the status
+  write that covers it is also treated as covered — the worker tools write the
+  status then the file in the same turn, so the two mtimes race. The window is
+  scoped to the covering status on purpose (set `RM_ARTEFACT_GRACE_ANY_STATUS=1`
+  for the broad "any status write" variant): a fully generic window would hide a
+  genuine protocol error such as a done report written seconds after a `working`
+  write.
+- **Progress notifications:** a `working -> working` status write whose message
+  differs from the last one delivered becomes a `progress` notification
+  (`Worker "<task>" progress (rev N, HH:MM): <message>`), at most once per
+  `RM_PROGRESS_NOTIFY_SECS` (default 600) per task. The same message is never
+  notified twice, and the window starts at the last delivered `working`
+  transition, so a spawn does not produce an immediate progress ping.
+  `RM_PROGRESS_NOTIFY_SECS=0` disables progress notifications.
+- **Long-turn watchdog:** while a task is `working` and its newest status-log
+  entry is older than `RM_LONG_TURN_SECS` (default 1200), one `long-turn`
+  notification is queued (task, rev, age, last message, pane id) per idle
+  period; a newer status entry re-arms it. It never fires for a task whose
+  status is not `working`. `RM_LONG_TURN_SECS=0` disables it.
+- **Duplicate suppression:** the poll body runs under `flock`
+  (`state/notify/poll.lock`), so overlapping polls cannot double-enqueue. A
+  `blocked -> blocked` re-report whose `.blocking-question` content is unchanged
+  since the last delivered blocked notification is silenced (a changed question
+  still notifies).
 - **Worker protocol: writing a blocking question implies `blocked`.**
   `rm_write_blocking_question` performs the status write itself
   (`Blocked: question written to state/workers/<task>.blocking-question`), and a
