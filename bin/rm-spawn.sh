@@ -178,6 +178,13 @@ PANE_ID=$("$SCRIPT_DIR/rm-herdr-workspace.sh" get-pane "$TASK_ID") || {
   exit 1
 }
 
+# Remember the pane so the poller can ask herdr for the live agent state
+# (state/workers/<task>.pane; rm-agent-state.sh falls back to the herdr meta and
+# the delivery journal for tasks spawned by older versions).
+PANE_FILE=$(rm_task_pane_file "$TASK_ID")
+mkdir -p "$(dirname "$PANE_FILE")"
+printf '%s\n' "$PANE_ID" > "$PANE_FILE"
+
 # Read the worktree path from meta — this is the isolated project dir for the worker
 WORKER_PROJECT_DIR=$(rm_read_herdr_meta_field "$TASK_ID" worktree 2>/dev/null || echo "$PROJECT_DIR")
 rm_log "worker project dir: $WORKER_PROJECT_DIR"

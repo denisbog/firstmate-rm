@@ -34,6 +34,11 @@ rm_task_lastmsg_file() {  # <task-id>
   printf '%s/%s.lastmsg' "$RM_STATUS_DIR" "$1"
 }
 
+# Pane id the worker was spawned into. Written by rm-spawn.sh; for older tasks
+# it is resolved from the herdr meta file or the delivery journal.
+rm_task_pane_file() {  # <task-id>
+  printf '%s/%s.pane' "$RM_STATUS_DIR" "$1"
+}
 rm_task_blocking_question_file() {  # <task-id>
   printf '%s/%s.blocking-question' "$RM_STATUS_DIR" "$1"
 }
@@ -258,6 +263,7 @@ rm_cleanup_task() {  # <task-id>
   rm -f "$(rm_task_statuslog_file "$task")"
   rm -f "$(rm_task_outbox_file "$task")"
   rm -f "$(rm_task_inbound_file "$task")"
+  rm -f "$(rm_task_pane_file "$task")"
   rm -f "$RM_STATUS_DIR/$task.session"
   rm -rf "$RM_DATA/$task"
   rm_notify_clear_task "$task"
@@ -353,10 +359,63 @@ rm_herdr_session() {
   printf '%s' "${HERDR_SESSION:-default}"
 }
 
+# The herdr binary is injectable (RM_HERDR_BIN) so tests can simulate agents.
+rm_herdr_bin() {
+  printf '%s' "${RM_HERDR_BIN:-herdr}"
+}
+
 rm_herdr_cli() {
-  local session
+  local session bin
   session=$(rm_herdr_session)
-  HERDR_SESSION="$session" herdr "$@" --session "$session"
+  bin=$(rm_herdr_bin)
+  HERDR_SESSION="$session" "$bin" "$@" --session "$session"
+}
+
+# Live herdr agent list, cached for the current shell (one CLI call per poll).
+# Prints a JSON array of agent objects ([] when herdr is unavailable).
+rm_agent_list_json() {
+  if [ -n "${RM_AGENT_LIST_CACHE+x}" ]; then
+    printf '%s' "$RM_AGENT_LIST_CACHE"
+    return 0
+  fi
+  local bin out
+  bin=$(rm_herdr_bin)
+  RM_AGENT_LIST_CACHE='[]'
+  if command -v "$bin" >/dev/null 2>&1; then
+    out=$(rm_herdr_cli agent list 2>/dev/null) || out=""
+    if [ -n "$out" ]; then
+      RM_AGENT_LIST_CACHE=$(printf '%s' "$out" | jq -c '.result.agents // []' 2>/dev/null || printf '[]')
+    fi
+  fi
+  printf '%s' "$RM_AGENT_LIST_CACHE"
+}
+
+# Field of the agent running in a pane ("" when unknown). Reads the cached list.
+rm_agent_field() {  # <pane> <field>
+  local pane=$1 field=$2 agents
+  agents=$(rm_agent_list_json)
+  [ -n "$agents" ] && [ "$agents" != "[]" ] || { printf ''; return 0; }
+  printf '%s' "$agents" | jq -r --arg p "$pane" --arg f "$field" \
+    'map(select(.pane_id == $p)) | (.[0][$f] // "")' 2>/dev/null || printf ''
+}
+
+# Pane id of a task: the spawn-written .pane file, else the herdr meta file,
+# else the pane named in the most recent delivery-journal event.
+rm_resolve_task_pane() {  # <task-id>
+  local task=$1 pane="" outbox
+  pane=$(cat "$(rm_task_pane_file "$task")" 2>/dev/null || true)
+  pane=$(printf '%s' "$pane" | head -1 | tr -d '[:space:]')
+  if [ -z "$pane" ]; then
+    pane=$(rm_read_herdr_meta_field "$task" pane_id 2>/dev/null || true)
+  fi
+  if [ -z "$pane" ]; then
+    outbox=$(rm_task_outbox_file "$task")
+    if [ -s "$outbox" ] && command -v jq >/dev/null 2>&1; then
+      pane=$(jq -r 'select(.pane != null) | .pane' "$outbox" 2>/dev/null | tail -1)
+    fi
+  fi
+  [ -n "$pane" ] || return 1
+  printf '%s' "$pane"
 }
 
 rm_herdr_workspace_label() {  # <task-id>
