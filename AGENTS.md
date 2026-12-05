@@ -151,7 +151,7 @@ This destroys the herdr workspace, removes status files, and prunes the worktree
 |------|-------------|
 | `rm_list_workers` | See all workers and their status |
 | `rm_check_worker` | Get full details on a worker |
-| `rm_answer_worker` | Answer a blocked worker (after asking the user) |
+| `rm_answer_worker` | Answer a blocked worker (after asking the user). Accepted while a `blocking-question` file exists even if the status is stale (not `blocked`) |
 | `rm_wait_for_worker` | Register async watch for status change |
 | `rm_merge_task` | Merge a completed task's branch into default branch with a descriptive merge message (only after user confirms) |
 | `rm_cleanup_task` | Destroy workspace and remove status files |
@@ -164,8 +164,9 @@ This destroys the herdr workspace, removes status files, and prunes the worktree
 | `bash bin/rm-send.sh <task-id> "<text>"` | Message a worker pane; verified, journaled, exits non-zero on failure |
 | `bash bin/rm-send.sh <task-id> --key Escape` | Send a key (Enter, Escape, C-c) |
 | `bash bin/rm-peek.sh <task-id> [lines]` | Read the worker pane |
+| `bash bin/rm-answer.sh <task-id> "<answer>"` | Write the answer file and wake the worker; gated on the question file (exit 3 = answer written, wake failed) |
 | `bash bin/rm-notify.sh pending` | Notifications not yet delivered to you |
-| `bash bin/rm-notify.sh debug <task-id>` | Poller cursor, notified signature, watch, pending queue entries |
+| `bash bin/rm-notify.sh debug <task-id>` | Poller cursor, notified signature, artefact signatures, watch, pending queue entries |
 | `bash bin/rm-selftest.sh [--quick]` | End-to-end self-test of delivery + notifications (+ real worker) |
 
 ### Notification & delivery model
@@ -175,6 +176,23 @@ This destroys the herdr workspace, removes status files, and prunes the worktree
   `bash bin/rm-notify.sh poll` and turns unseen entries into notifications with
   `previous -> new` status, message, blocking question, last message and done
   report.
+- **Artefact safety net:** `poll` also tracks a signature (content hash + size +
+  mtime) over `state/workers/<task>.blocking-question`, `.done-report` and
+  `.lastmsg`. If one changes and no status write covers it (nothing newer than
+  the status, and the status that covers it was not delivered), the manager gets
+  an `unreported-question` / `unreported-report` / `unreported-message`
+  notification naming the file and its first lines. Signatures are seeded on a
+  task's first poll (old files from a previous run never fire), persisted in
+  `state/notify/tasks/<task>.json` (`rm-notify.sh debug <task>` prints them), and
+  deduplicated per signature. A normal `blocked`/`completed` transition
+  suppresses the matching artefact notification.
+- **Worker protocol: writing a blocking question implies `blocked`.**
+  `rm_write_blocking_question` performs the status write itself
+  (`Blocked: question written to state/workers/<task>.blocking-question`), and a
+  following `rm_report_status("blocked")` in the same turn is collapsed into the
+  same transition, so one blocking event produces exactly one notification.
+  Status is the only channel the manager polls: a question file alone is a
+  protocol error even though the safety net above catches it.
 - Notifications go to `state/notify/queue.jsonl`; the extension delivers them via
   `pi.sendUserMessage()` and acks each id in `state/notify/acked.jsonl`. Unacked
   entries survive restarts and are retried — a missed poll cannot lose a
@@ -198,11 +216,11 @@ This destroys the herdr workspace, removes status files, and prunes the worktree
 
 | Tool | Purpose |
 |------|---------|
-| `rm_report_status` | Report working/blocked/completed/failed |
-| `rm_write_blocking_question` | Write question when blocked |
-| `rm_read_blocking_answer` | Read the main agent's answer |
+| `rm_report_status` | Report working/blocked/completed/failed (the only channel the manager polls) |
+| `rm_write_blocking_question` | Write question when blocked — also reports `blocked` itself (one notification per turn) |
+| `rm_read_blocking_answer` | Read the main agent's answer; consumes the question/answer files and sets the status back to `working` |
 | `rm_write_last_message` | Write summary before completing |
-| `rm_write_done_report` | Write implementation report |
+| `rm_write_done_report` | Write implementation report; writing it while `blocked`/unknown adds a protocol warning line |
 
 ## TUI Commands
 

@@ -96,9 +96,10 @@ function writeStatus(status: string, message: string) {
   }
 }
 
-function appendStatus(...lines: string[]) {
-  appendFileSync(statusFile(), lines.join("\n") + "\n", "utf8");
-}
+// Note: the status file is overwritten atomically by writeStatus(); appending
+// free-form event lines into it (the old appendStatus) left stale keys behind
+// and made the status file disagree with the status log. Events go to the
+// status log instead.
 
 function writeFileStr(path: string, content: string) {
   writeFileSync(path, `${content}\n`, "utf8");
@@ -155,6 +156,38 @@ function notifyMain(status: string, message: string) {
   );
 }
 
+// --- status reporting with same-turn idempotency ---------------------------
+//
+// Writing a blocking question implies "blocked". rm_write_blocking_question
+// therefore performs the status write itself, so a question can never exist
+// without the manager being notified (previously a worker that wrote a question
+// and then slept left the manager uninformed). A worker that also calls
+// rm_report_status("blocked") in the same turn is collapsed into the same
+// transition: one blocking event, one notification.
+let turnCounter = 0;
+let blockedTurn = -1;
+
+function readStatusValue(): string {
+  try {
+    const content = readFileSync(statusFile(), "utf8");
+    const match = content.match(/^status=(.*)$/m);
+    return match ? match[1].trim() : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+// Writes a transition unless it would duplicate a 'blocked' already reported in
+// this turn. Returns whether the status was written.
+function reportStatus(status: string, message: string): boolean {
+  if (status === "blocked" && blockedTurn === turnCounter) return false;
+  notifyMain(status, message);
+  if (status === "blocked") blockedTurn = turnCounter;
+  return true;
+}
+
+const blockingQuestionRel = () => `state/workers/${rmTaskId}.blocking-question`;
+
 // Persist the pi session ID so the main agent can resume this session.
 // The session-id was set at launch via --session-id rm-<task-id>,
 // so the main agent can resume it with `pi --session rm-<task-id>`.
@@ -171,6 +204,12 @@ export default function (pi: ExtensionAPI) {
     notifyMain("working", "Worker pi agent started");
     writeFileStr(lastMsgFile(), "Worker agent started and ready.");
   });
+
+  // A turn boundary resets the "blocked already reported" dedupe: a worker that
+  // blocks again in a later turn must notify the manager again.
+  pi.on?.("turn_start", (() => {
+    turnCounter += 1;
+  }) as any);
 
   pi.on?.("session_shutdown", () => {
     // Persist session info on shutdown so the main agent can find it
@@ -227,7 +266,8 @@ export default function (pi: ExtensionAPI) {
     promptSnippet: "Report your current work status to the main pi agent.",
     promptGuidelines: [
       "Use status 'working' for progress updates (e.g., 'working on X module').",
-      "Use status 'blocked' when you need user input or guidance. Also call rm_write_blocking_question to describe what you need.",
+      "Use status 'blocked' when you need user input or guidance. Prefer rm_write_blocking_question: writing a question implies blocked and reports it for you. If you call both in one turn, the duplicate is collapsed (one notification).",
+      "Status is the only channel the manager polls — a question file alone is not enough. Always end a blocking turn with a status write (rm_write_blocking_question does it for you).",
       "Use status 'completed' when you have finished implementing and committed your changes. Also call rm_write_done_report and rm_write_last_message before reporting completed. The user will push and merge manually.",
       "Use status 'failed' if the task cannot be completed.",
     ],
@@ -237,14 +277,19 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_toolCallId, params) {
       const { status, message } = params;
-      notifyMain(status, message);
+      const notified = reportStatus(status, message);
       // Persist session info on final statuses so the main agent can resume
       if (status === "completed" || status === "failed") {
         persistSessionInfo();
       }
+      // A duplicate 'blocked' in the same turn is intentional: the blocking
+      // question already reported it.
+      const text = notified
+        ? `Status reported: ${status} — ${message}`
+        : `Status '${status}' was already reported in this turn by rm_write_blocking_question; no duplicate notification was sent.`;
       return {
-        content: [{ type: "text", text: `Status reported: ${status} — ${message}` }],
-        details: { status, message },
+        content: [{ type: "text", text }],
+        details: { status, message, notified },
       };
     },
   });
@@ -252,12 +297,13 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool?.({
     name: "rm_write_blocking_question",
     label: "Write blocking question",
-    description: "Write a blocking question for the main pi agent. Call this BEFORE reporting 'blocked' status. The main agent will read this and provide an answer via rm_blocking_answer.",
+    description: "Write a blocking question for the main pi agent. Writing a question implies 'blocked': this tool also reports the blocked status (with a message naming the question file), so the manager is notified. The main agent reads the question and answers via rm_answer_worker.",
     promptSnippet: "Write a question to the main pi agent when you need guidance or input to continue.",
     promptGuidelines: [
-      "Call this BEFORE rm_report_status with status=blocked.",
+      "Writing a question implies 'blocked': this tool reports the blocked status for you (one notification, no duplicate if you also call rm_report_status with status=blocked in the same turn).",
       "Describe clearly what you need: what decision or information is blocking you.",
       "After the main pi agent provides the answer, call rm_read_blocking_answer to read it.",
+      "Status is the only channel the manager polls — never write a question and then just wait/sleep without a status write.",
     ],
     parameters: Type.Object({
       question: Type.String({ description: "Your question or what you need from the user" }),
@@ -265,9 +311,17 @@ export default function (pi: ExtensionAPI) {
     async execute(_toolCallId, params) {
       const { question } = params;
       writeFileStr(blockingQuestionFile(), question);
+      // A question without a status write used to leave the manager blind.
+      // Writing the question *is* the blocked event, so perform that write here
+      // (idempotent inside one turn).
+      const rel = blockingQuestionRel();
+      const notified = reportStatus("blocked", `Blocked: question written to ${rel}`);
+      const text = notified
+        ? `Blocking question written to ${rel}. The manager was notified (status blocked). Wait for the answer, then call rm_read_blocking_answer.`
+        : `Blocking question written to ${rel}. Status was already reported as blocked in this turn, so no duplicate notification was sent. Wait for the answer, then call rm_read_blocking_answer.`;
       return {
-        content: [{ type: "text", text: `Blocking question written. Waiting for answer from main agent.` }],
-        details: { question },
+        content: [{ type: "text", text }],
+        details: { question, notified, questionFile: rel },
       };
     },
   });
@@ -275,11 +329,11 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool?.({
     name: "rm_read_blocking_answer",
     label: "Read blocking answer",
-    description: "Read the answer from the main pi agent. Call this after reporting 'blocked' status. If no answer is available yet, it will indicate that.",
+    description: "Read the answer from the main pi agent. Call this after writing a blocking question. On success the question/answer files are consumed and the status returns to 'working'. If no answer is available yet, it will say so.",
     promptSnippet: "Check if the main pi agent has provided an answer to your blocking question.",
     promptGuidelines: [
       "If no answer is available yet, wait a bit and try again.",
-      "Once you have the answer, continue implementing the task.",
+      "Once you have the answer, continue implementing the task (the status is set back to 'working' automatically).",
     ],
     parameters: Type.Object({}),
     async execute() {
@@ -289,9 +343,14 @@ export default function (pi: ExtensionAPI) {
         // for a real, empty answer).
         try { unlinkSync(blockingAnswerFile()); } catch {}
         try { unlinkSync(blockingQuestionFile()); } catch {}
-        // Update status
-        appendStatus("event=answer_received");
+        // The blocking event is over: drop the stale 'blocked' status so the
+        // next question is a fresh event (otherwise a leftover 'blocked' would
+        // swallow the notification for the next block). The last message is
+        // written before the status so the status file stays the newest
+        // artefact — the manager's safety net treats anything newer than the
+        // status write as an unreported artefact.
         writeFileStr(lastMsgFile(), `Received answer from main agent: ${answer}`);
+        writeStatus("working", "Received answer from main agent; resuming");
         return {
           content: [{ type: "text", text: `Answer from main agent:\n\n${answer}\n\nContinue implementing the task. When done, commit your changes and report 'completed'.` }],
           details: { answer },
@@ -330,7 +389,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool?.({
     name: "rm_write_done_report",
     label: "Write done report",
-    description: "Write a done report describing the implementation approach. Call this before reporting 'completed' status.",
+    description: "Write a done report describing the implementation approach. Call this before reporting 'completed' status. Writing it while the status is 'blocked' or unknown is a protocol error: the report is written with a warning line and the manager is not told the task finished (the status write is what notifies the manager).",
     promptSnippet: "Write a detailed report of what was accomplished, to be persisted for the main agent.",
     promptGuidelines: [
       "Describe the implementation approach, key changes made, and any challenges.",
@@ -342,10 +401,32 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_toolCallId, params) {
       const { report } = params;
-      writeFileStr(doneReportFile(), report);
+      const status = readStatusValue();
+      let body = report;
+      let warning: string | null = null;
+      // A done report is expected while the worker is "working" (report first,
+      // then report 'completed'). Writing one while the status is blocked or
+      // unknown means the manager may never learn the work finished, so record
+      // the protocol error in the report and say it out loud. Do not
+      // auto-complete: the worker may still be mid-task. The manager's artefact
+      // safety net surfaces such a report even without a status write.
+      const suspicious = status !== "working" && status !== "completed" && status !== "failed";
+      if (suspicious) {
+        warning = `[rm-warning] rm_write_done_report was called while status was "${status}" (expected "working", then a completed/failed status). This write does not notify the manager by itself — report a final status when the work is done.`;
+        body = `${warning}\n\n${report}`;
+        console.error(`[rm] warning: done report written for ${rmTaskId} while status was "${status}"`);
+      }
+      writeFileStr(doneReportFile(), body);
       return {
-        content: [{ type: "text", text: `Done report written.` }],
-        details: { report },
+        content: [
+          {
+            type: "text",
+            text: warning
+              ? `Done report written, but the status was "${status}", not completed/failed.\n${warning}`
+              : `Done report written.`,
+          },
+        ],
+        details: { report: body, statusAtWrite: status, protocolWarning: !!warning },
       };
     },
   });
