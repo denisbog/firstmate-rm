@@ -1,5 +1,11 @@
 // firstmate-rm watcher extension for the main Pi agent.
 //
+// Two sources of truth (see AGENTS.md): liveness = herdr's agent state for the
+// worker's pane (state/workers/<task>.pane -> `herdr agent get`/`list`, wrapped
+// by bin/rm-agent-state.sh, injectable with RM_HERDR_BIN and fail-soft so a task
+// without a pane is a named degraded mode); semantics = our status record, only
+// for blocked (+question), completed (+report) and failed.
+//
 // Worker -> manager notifications are durable, not poller-memory:
 //   - workers append every status write to state/workers/<task>.statuslog
 //   - `bin/rm-notify.sh poll` turns unseen log entries + pending watches into
@@ -619,7 +625,7 @@ export default function (pi: ExtensionAPI) {
     name: "rm_wait_for_worker",
     label: "Wait for worker (async)",
     description:
-      "Register a non-blocking watch for a worker to reach a specific status (e.g. 'completed', 'blocked'). Returns immediately. The watch is persisted on disk and re-armed, so registering while the worker is already at that status does not lose the next transition.",
+      "Register a non-blocking watch for a worker to reach a semantic status ('blocked', 'completed', 'failed') or a herdr agent state ('idle', 'working', 'done', 'unknown' — liveness comes from herdr, so a worker that never writes a status still fires). Returns immediately. The watch is persisted on disk and re-armed, so registering while the worker is already at that status does not lose the next transition.",
     promptSnippet:
       "Register an async watch for when a worker reaches a target status. Non-blocking - returns immediately.",
     promptGuidelines: [

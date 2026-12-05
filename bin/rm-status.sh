@@ -17,7 +17,7 @@
 #   rm-status.sh write-pr-info <task-id> <url> [description...]
 #   rm-status.sh read-pr-url <task-id>
 #   rm-status.sh list [<status>]
-#   rm-status.sh view [--json]               Dashboard: status, notified, watch, delivery
+#   rm-status.sh view [--json]               Dashboard: semantic status/rev, last write age, live herdr state, watch, delivery facts
 #   rm-status.sh cleanup <task-id>
 
 set -eu
@@ -45,12 +45,12 @@ usage() {
   echo "  write-pr-info <task-id> <url> [desc]     Write PR info"
   echo "  read-pr-url <task-id>                    Read PR URL"
   echo "  list [<status>]                          List tasks (optionally filtered by status)"
-  echo "  view [--json]                            Dashboard: status, notification delivery, watch, outbound"
+  echo "  view [--json]                            Dashboard: status/rev, last write age, herdr agent state, watch, queued/outbound delivery"
   echo "  cleanup <task-id>                        Remove all state for a task"
 }
 
 
-# --- view: per-task notification / delivery dashboard -----------------------
+# --- view: per-task semantics (status) + liveness (herdr) + delivery facts ---
 rm_view_epoch_to_hm() {  # <epoch-seconds> -> HH:MM:SS (local)
   local ts=$1
   case "$ts" in
@@ -115,24 +115,58 @@ cmd_view() {
   local acked_map="{}"
   [ -s "$RM_NOTIFY_ACKS" ] && acked_map=$(jq -s 'map({key: .id, value: true}) | from_entries' "$RM_NOTIFY_ACKS" 2>/dev/null || printf '{}')
 
+  # One herdr agent list for all tasks (liveness), not one CLI call per task.
+  local agents_json="[]"
+  agents_json=$("$SCRIPT_DIR/rm-agent-state.sh" --list --json 2>/dev/null || printf '[]')
+
   if [ "$json" -eq 0 ]; then
-    printf '%-22s %-10s %-4s %-5s %-30s %-18s %s\n' TASK STATUS REV AGE NOTIFIED WATCH OUTBOUND
+    printf '%-22s %-10s %-4s %-5s %-9s %-16s %s\n' TASK STATUS REV LAST HERDR WATCH DELIVERY
   fi
 
   while IFS= read -r task; do
     [ -n "$task" ] || continue
-    local status message ts rev state notified_sig notified_status notified_at watch pending outbound inbound
+    local status message ts rev watch pending outbound inbound
+    local log_file last_ts herdr_state herdr_pane herdr_rev herdr_seq liveness delivery
     status=$(rm_status_field "$task" status 2>/dev/null || printf 'unknown')
     message=$(rm_status_field "$task" message 2>/dev/null || printf '')
     ts=$(rm_status_field "$task" ts 2>/dev/null || printf '0')
     rev=$(rm_status_field "$task" rev 2>/dev/null || printf '0')
-    state=$(rm_notify_task_state_file "$task")
-    notified_status=""; notified_at=0; notified_sig=""
-    if [ -s "$state" ]; then
-      IFS=$'\t' read -r notified_status notified_at notified_sig < <(
-        jq -r '[(.notified_status // ""), (.notified_at // 0), (.notified_sig // "")] | @tsv' "$state" 2>/dev/null
-      ) || true
+    # Defaults for an unreadable status record (the grep pipeline hides failures).
+    [ -n "$status" ] || status="unknown"
+    case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
+    case "$rev" in ''|*[!0-9]*) rev=0 ;; esac
+    # LAST: age of the newest status write (the status-log entry the poller uses).
+    last_ts=$ts
+    log_file=$(rm_task_statuslog_file "$task")
+    if [ -s "$log_file" ]; then
+      local logged_ts
+      logged_ts=$(tail -n 1 "$log_file" 2>/dev/null | jq -r '.ts // empty' 2>/dev/null || true)
+      case "$logged_ts" in
+        ''|*[!0-9]*) : ;;
+        *) last_ts=$logged_ts ;;
+      esac
     fi
+    # HERDR: the live agent state for the task's pane (liveness authority).
+    herdr_state=""
+    herdr_pane=$(rm_resolve_task_pane "$task" 2>/dev/null || true)
+    herdr_rev=0
+    herdr_seq=0
+    if [ -z "$herdr_pane" ]; then
+      liveness="degraded: no pane"
+    elif [ "$agents_json" = "[]" ] || [ -z "$agents_json" ]; then
+      liveness="degraded: no herdr"
+    else
+      IFS=$'\t' read -r herdr_state herdr_rev herdr_seq < <(
+        printf '%s' "$agents_json" | jq -r --arg p "$herdr_pane" '
+          map(select(.pane == $p)) | (.[0] // {}) |
+          [(.agent_status // ""), (.revision // 0), (.state_change_seq // 0)] | @tsv' 2>/dev/null
+      ) || true
+      case "$herdr_state" in
+        ''|'~') herdr_state="?"; liveness="degraded: no agent" ;;
+        *) liveness="herdr" ;;
+      esac
+    fi
+    [ -n "$herdr_state" ] || herdr_state="-"
     pending=0
     if [ -s "$RM_NOTIFY_QUEUE" ]; then
       pending=$(jq -r --argjson acked "$acked_map" --arg t "$task" \
@@ -148,28 +182,34 @@ cmd_view() {
     fi
     outbound=$(rm_view_outbound "$task")
     inbound=$(rm_view_inbound_last "$task")
+    # DELIVERY carries delivery facts only: notifications still queued for this
+    # task (not acked yet) and the last outbound message state.
+    delivery=""
+    [ "$pending" -gt 0 ] && delivery="queued=$pending"
+    if [ -n "$outbound" ] && [ "$outbound" != "-" ]; then
+      delivery="${delivery:+$delivery }out:$outbound"
+    fi
+    [ -n "$delivery" ] || delivery="-"
 
     if [ "$json" -eq 1 ]; then
       jq -cn --arg task "$task" --arg status "$status" --arg message "$message" \
+        --argjson last_write_ts "$last_ts" \
         --argjson ts "${ts:-0}" --argjson rev "${rev:-0}" \
-        --arg notified_status "$notified_status" --argjson notified_at "${notified_at:-0}" \
+        --arg herdr_state "$herdr_state" --arg herdr_pane "$herdr_pane" \
+        --argjson herdr_rev "${herdr_rev:-0}" --argjson herdr_seq "${herdr_seq:-0}" \
+        --arg liveness "$liveness" \
         --argjson pending "$pending" --arg watch "$watch" --arg outbound "$outbound" \
         --arg inbound "$inbound" \
         '{task_id:$task, status:$status, message:$message, ts:$ts, rev:$rev,
-          notified_status:(if $notified_status == "" then null else $notified_status end),
-          notified_at:$notified_at, pending_notifications:$pending,
+          last_write_ts:$last_write_ts,
+          herdr_state:$herdr_state, herdr_pane:(if $herdr_pane == "" then null else $herdr_pane end),
+          herdr_revision:$herdr_rev, herdr_state_change_seq:$herdr_seq,
+          liveness:$liveness, pending_notifications:$pending,
           watch:(if $watch == "-" then null else $watch end),
           outbound:$outbound, worker_inbound_last_ts:$inbound}'
     else
-      local notified_str
-      if [ -n "$notified_status" ]; then
-        notified_str="$notified_status@$(rm_view_epoch_to_hm "$((notified_at / 1000))")"
-      else
-        notified_str="-"
-      fi
-      [ "$pending" -gt 0 ] && notified_str="$notified_str pending=$pending"
-      printf '%-22s %-10s %-4s %-5s %-30s %-18s %s\n' \
-        "$task" "$status" "$rev" "$(rm_view_age "$ts")" "$notified_str" "$watch" "$outbound"
+      printf '%-22s %-10s %-4s %-5s %-9s %-16s %s\n' \
+        "$task" "$status" "$rev" "$(rm_view_age "$last_ts")" "$herdr_state" "$watch" "$delivery"
     fi
   done <<<"$tasks"
 

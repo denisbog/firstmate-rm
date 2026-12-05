@@ -160,39 +160,74 @@ This destroys the herdr workspace, removes status files, and prunes the worktree
 
 | Script | Purpose |
 |--------|---------|
-| `bash bin/rm-status.sh view [--json]` | Per-task status/rev, age, notified state, pending notifications, watch, outbound delivery/consumption |
+| `bash bin/rm-status.sh view [--json]` | Per-task semantic status/rev, last write age, **live herdr state**, watch, delivery facts (queued notifications, outbound state) |
 | `bash bin/rm-send.sh <task-id> "<text>"` | Message a worker pane; verified, journaled, exits non-zero on failure |
 | `bash bin/rm-send.sh <task-id> --key Escape` | Send a key (Enter, Escape, C-c) |
 | `bash bin/rm-peek.sh <task-id> [lines]` | Read the worker pane |
 | `bash bin/rm-answer.sh <task-id> "<answer>"` | Write the answer file and wake the worker; gated on the question file (exit 3 = answer written, wake failed) |
 | `bash bin/rm-notify.sh pending` | Notifications not yet delivered to you |
-| `bash bin/rm-notify.sh debug <task-id>` | Poller cursor, notified signature, artefact signatures, watch, pending queue entries |
+| `bash bin/rm-notify.sh debug <task-id>` | Poller cursor, dedupe keys (status rev + herdr `state_change_seq`), herdr agent state, lock holder, env knobs, watch, pending queue entries |
+| `bash bin/rm-agent-state.sh <task-id>` | Live herdr agent state for a task (`idle`/`working`/`blocked`/`done`/`unknown` + revision/seq); fails soft, so callers can fall back to the status record |
 | `bash bin/rm-selftest.sh [--quick]` | End-to-end self-test of delivery + notifications (+ real worker) |
 
 ### Notification & delivery model
 
-- Workers append every status write to `state/workers/<task>.statuslog`
-  (atomic status file + append-only log). The manager extension polls with
-  `bash bin/rm-notify.sh poll` and turns unseen entries into notifications with
-  `previous -> new` status, message, blocking question, last message and done
-  report.
-- **Artefact safety net:** `poll` also tracks a signature (content hash + size +
-  mtime) over `state/workers/<task>.blocking-question`, `.done-report` and
-  `.lastmsg`. If one changes and no status write covers it (nothing newer than
-  the status, and the status that covers it was not delivered), the manager gets
-  an `unreported-question` / `unreported-report` / `unreported-message`
-  notification naming the file and its first lines. Signatures are seeded on a
-  task's first poll (old files from a previous run never fire), persisted in
-  `state/notify/tasks/<task>.json` (`rm-notify.sh debug <task>` prints them), and
-  deduplicated per signature. A normal `blocked`/`completed` transition
-  suppresses the matching artefact notification.
+Two sources of truth, with disjoint jobs:
+
+- **Liveness = herdr, exclusively.** `herdr agent get <pane>` / `herdr agent list`
+  report the live agent state of a worker's pane (`idle`, `working`, `blocked`,
+  `done`, `unknown`) with `revision`, `state_change_seq` and `completion_seq`.
+  herdr answers "is the agent running, has it finished its turn, is it waiting".
+  It is the source of truth for watches, the `HERDR` column of
+  `bash bin/rm-status.sh view`, and for stall/end-of-turn detection.
+  `bin/rm-agent-state.sh [<task>|--pane <pane>] [--json]` and
+  `bin/rm-agent-state.sh --list [--json]` wrap it (one CLI call for all agents),
+  and fail soft (exit 1 plus a one-line message on stderr) when herdr, the pane
+  or the agent is unavailable so callers fall back to the status record. The
+  herdr binary is injectable with `RM_HERDR_BIN` (default `herdr`) for tests.
+- **Semantics = our status record only.** `state/workers/<task>.status` (written
+  through `rm_report_status` / `rm_write_blocking_question`) carries only what
+  herdr cannot know: `blocked` (+ `.blocking-question`), `completed` (+
+  `.done-report`), `failed`. One record per event, one revision per write. The
+  append-only `.statuslog` stays the durable event log for the poller.
+- **Delivery: three notification kinds** (plus watch deliveries, below):
+  1. `transition` — a semantic `blocked` / `completed` / `failed` write, once per
+     revision. `spawned` / `working` writes are *not* notifications: the manager
+     spawned the worker, and herdr shows whether it is alive.
+  2. `turn-ended` — herdr reports `done`/`idle` while the semantic status is
+     still `working`: the worker finished a turn without a status write. One
+     notification per `(agent_state, revision, state_change_seq)`; the text names
+     the revision, the age, and whatever the worker left behind (last message,
+     blocking question, done report) so the manager can act without guessing.
+     This replaces all time-based heuristics — a long turn is simply herdr
+     `working`, and a finished turn is the event worth reporting.
+  3. `error` — named, once per cause, never silent: a malformed/unreadable status
+     record, a semantic status that contradicts herdr (agent `working` again
+     while the status still says `completed`/`blocked`/`failed`), and degraded
+     liveness for a task whose pane is unknown or whose herdr lookup fails
+     ("degraded: no pane" / "degraded: no herdr").
+  `watch` and `timeout` entries deliver `rm_wait_for_worker`, not a state change:
+  a watch may target a semantic status (`blocked`/`completed`/`failed`) or a
+  herdr agent state (`idle`/`working`/`done`/`unknown`, deduped on
+  `state_change_seq`), so a worker that never writes a status still fires its
+  watch.
+- **Duplicate suppression:** `poll` runs under `flock`
+  (`state/notify/poll.lock`), semantic transitions are deduped on
+  `(status, message, ts, rev)` and herdr anomalies on
+  `(agent_state, revision, state_change_seq)`, both persisted in
+  `state/notify/tasks/<task>.json` so restarts and overlapping polls cannot
+  notify one event twice. A `blocked -> blocked` re-report whose
+  `.blocking-question` content is unchanged is silenced (a changed question still
+  notifies). `RM_AGENT_STATE_GRACE_SECS` (default 15) ignores a herdr/status
+  disagreement while the status write is younger than the window, so a transition
+  still in flight is not reported.
 - **Worker protocol: writing a blocking question implies `blocked`.**
   `rm_write_blocking_question` performs the status write itself
   (`Blocked: question written to state/workers/<task>.blocking-question`), and a
   following `rm_report_status("blocked")` in the same turn is collapsed into the
   same transition, so one blocking event produces exactly one notification.
   Status is the only channel the manager polls: a question file alone is a
-  protocol error even though the safety net above catches it.
+  protocol error that the turn-ended/error paths surface.
 - Notifications go to `state/notify/queue.jsonl`; the extension delivers them via
   `pi.sendUserMessage()` and acks each id in `state/notify/acked.jsonl`. Unacked
   entries survive restarts and are retried — a missed poll cannot lose a
