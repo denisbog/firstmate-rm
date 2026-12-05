@@ -86,6 +86,16 @@ printf '%s\n' "$ANSWER" > "$tmp" && mv -f "$tmp" "$ANSWER_FILE"
 rm_status_append "$TASK_ID" "event=answer_provided"
 rm_log "answer written for $TASK_ID (gate: $GATE, status: $STATUS)"
 
+# Answering unblocks the worker, so the semantic status must stop saying
+# "blocked": otherwise herdr reporting "working" while the status still says
+# "blocked" looks like a contradiction and fires an anomaly notification for an
+# expected transition. A working write is not a notification, and any later real
+# status write from the worker overrides this one.
+if [ "$STATUS" = "blocked" ]; then
+  rm_status_write "$TASK_ID" "working" \
+    "Answer delivered by the manager; resuming (was blocked)." >/dev/null 2>&1 || true
+fi
+
 # 2) Wake the worker. Without this an idle worker never learns that an answer
 #    exists; a failure here is reported, not fatal.
 PANE_ID=$("$SCRIPT_DIR/rm-herdr-workspace.sh" get-pane "$TASK_ID" 2>/dev/null || true)
